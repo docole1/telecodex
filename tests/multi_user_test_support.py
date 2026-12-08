@@ -442,6 +442,8 @@ class FakeCodex:
         self.started = False
         self.closed = False
         self.models: list[CodexModel] = []
+        self.model_provider = "openai"
+        self.provider_model_calls: list[tuple[str, str | None, str | None]] = []
         self.thread_model: str | None = None
         self.thread_effort: str | None = None
         self.working_directory = Path("/tmp")
@@ -614,18 +616,35 @@ class FakeCodex:
     async def last_assistant_message(self, _thread_id: str) -> str:
         return "latest assistant response"
 
-    async def select_thread(self, thread_id: str, cwd: Path, *, force: bool = False) -> None:
+    async def select_thread(
+        self,
+        thread_id: str,
+        cwd: Path,
+        *,
+        force: bool = False,
+        model_provider: str | None = None,
+    ) -> None:
         self.select_calls.append((thread_id, cwd))
         if self.select_error is not None:
             raise self.select_error
+        if model_provider is not None:
+            self.model_provider = model_provider
         self.state.thread_id = thread_id
         self.state.cwd = str(cwd)
         self.working_directory = cwd
 
-    async def fork_thread_by_id(self, thread_id: str, cwd: Path) -> str:
+    async def fork_thread_by_id(
+        self,
+        thread_id: str,
+        cwd: Path,
+        *,
+        model_provider: str | None = None,
+    ) -> str:
         self.fork_by_id_calls.append((thread_id, cwd))
         if self.fork_by_id_error is not None:
             raise self.fork_by_id_error
+        if model_provider is not None:
+            self.model_provider = model_provider
         self.state.thread_id = "thread-forked-from-picker"
         self.state.cwd = str(cwd)
         self.working_directory = cwd
@@ -662,6 +681,17 @@ class FakeCodex:
         return model, effort
 
     async def select_model(self, model: str | None, effort: str | None = None) -> None:
+        self.state.selected_model = model
+        self.state.selected_effort = effort
+
+    async def select_model_for_provider(
+        self,
+        provider_id: str,
+        model: str | None,
+        effort: str | None = None,
+    ) -> None:
+        self.model_provider = provider_id
+        self.provider_model_calls.append((provider_id, model, effort))
         self.state.selected_model = model
         self.state.selected_effort = effort
         if self.state.thread_id:

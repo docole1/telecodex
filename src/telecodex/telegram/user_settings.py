@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from typing import Any, Callable
 
 from aiogram import Bot
 
+from telecodex.codex.app_server import OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID
 from telecodex.codex.permissions import PERMISSION_MODES
 from telecodex.codex.types import CodexModel, FastTierUnavailableError, MemoryFeatureUnavailableError
 from telecodex.i18n import SUPPORTED_LANGUAGES, TextCatalog
@@ -30,7 +32,11 @@ from telecodex.telegram.pickers import (
     PermissionsPicker,
     SkillPicker,
 )
-from telecodex.telegram.updates import TelegramCallbackContext, TelegramMessageContext
+from telecodex.telegram.updates import TelegramCallbackContext, TelegramMessageContext, parse_command
+
+_OPENROUTER_MODEL_SLUG = re.compile(
+    r"(?:~?[A-Za-z0-9][A-Za-z0-9._+-]*/[A-Za-z0-9][A-Za-z0-9._:+-]*|@preset/[A-Za-z0-9][A-Za-z0-9._-]*)\Z"
+)
 class TelegramSettingsController:
     """Own the model, permission, language, mode, skill, and memory pickers."""
 
@@ -51,6 +57,7 @@ class TelegramSettingsController:
         selected_output_mode: Callable[[], str],
         group_all_messages_to_codex: Callable[[], bool],
         set_group_all_messages_to_codex: Callable[[bool], bool] | None,
+        openrouter_enabled: bool = False,
     ) -> None:
         self.telegram = telegram
         self.chat_id = chat_id
@@ -66,6 +73,7 @@ class TelegramSettingsController:
         self._selected_output_mode = selected_output_mode
         self._group_all_messages_to_codex = group_all_messages_to_codex
         self._set_group_all_messages_to_codex = set_group_all_messages_to_codex
+        self._openrouter_enabled = openrouter_enabled
         self.model_picker: ModelPicker | None = None
         self.language_picker: LanguagePicker | None = None
         self.mode_picker: ModePicker | None = None
@@ -79,6 +87,7 @@ class TelegramSettingsController:
         return self._is_attached()
 
     async def _show_model_picker(self, chat_id: int) -> None:
+        self.model_picker = None
         try:
             codex = self._codex()
             models = await codex.list_models()
@@ -121,6 +130,69 @@ class TelegramSettingsController:
         if isinstance(message_id, int):
             picker.message_id = message_id
             self.model_picker = picker
+
+    async def _consume_openrouter_model_input(self, incoming: TelegramMessageContext) -> bool:
+        picker = self.model_picker
+        if picker is None or not picker.awaiting_openrouter_model:
+            return False
+        if parse_command(incoming.text) is not None:
+            picker.awaiting_openrouter_model = False
+            await self._restore_model_picker(incoming.chat_id, picker)
+            return False
+        if incoming.attachments:
+            await self.telegram.send_message(
+                incoming.chat_id,
+                self._text("models.label.openrouter_slug_text_only"),
+                reply_to_message_id=incoming.message_id,
+            )
+            return True
+        model_id = incoming.text.strip()
+        if len(model_id) > 160 or not _OPENROUTER_MODEL_SLUG.fullmatch(model_id):
+            await self.telegram.send_message(
+                incoming.chat_id,
+                self._text("models.label.openrouter_slug_invalid"),
+                reply_to_message_id=incoming.message_id,
+            )
+            return True
+        try:
+            await self._codex().select_model_for_provider(
+                OPENROUTER_PROVIDER_ID,
+                model_id,
+                None,
+            )
+        except Exception as exc:
+            self._log_failure(
+                "Could not select an OpenRouter model",
+                exc,
+                event="telegram.models.openrouter_select_failed",
+                model=model_id,
+            )
+            await self.telegram.send_message(
+                incoming.chat_id,
+                self._text("models.label.openrouter_selection_failed"),
+                reply_to_message_id=incoming.message_id,
+            )
+            return True
+        picker.current_model = model_id
+        picker.current_effort = None
+        picker.awaiting_openrouter_model = False
+        await self._restore_model_picker(incoming.chat_id, picker)
+        await self.telegram.send_message(
+            incoming.chat_id,
+            self._text("models.label.openrouter_selection_saved", model=model_id),
+            reply_to_message_id=incoming.message_id,
+        )
+        return True
+
+    async def _restore_model_picker(self, chat_id: int, picker: ModelPicker) -> None:
+        if picker.message_id is None:
+            return
+        await self._edit_message(
+            chat_id,
+            picker.message_id,
+            self._model_picker_text(picker),
+            self._model_picker_keyboard(picker),
+        )
 
 
     async def _show_language_picker(self, chat_id: int) -> None:
@@ -996,6 +1068,28 @@ class TelegramSettingsController:
             return
 
         action = parts[2]
+        if action == "o" and len(parts) == 3 and self._openrouter_enabled:
+            picker.awaiting_openrouter_model = True
+            await self.telegram.answer_callback_query(incoming.callback_id)
+            await self._edit_message(
+                incoming.chat_id,
+                incoming.message_id,
+                self._model_picker_text(picker),
+                self._model_picker_keyboard(picker),
+            )
+            return
+        if action == "x" and len(parts) == 3 and picker.awaiting_openrouter_model:
+            picker.awaiting_openrouter_model = False
+            await self.telegram.answer_callback_query(incoming.callback_id)
+            await self._edit_message(
+                incoming.chat_id,
+                incoming.message_id,
+                self._model_picker_text(picker),
+                self._model_picker_keyboard(picker),
+            )
+            return
+        if action != "o":
+            picker.awaiting_openrouter_model = False
         if picker.effort_model_index is not None:
             model = picker.models[picker.effort_model_index]
             if action == "b" and len(parts) == 3:
@@ -1025,7 +1119,11 @@ class TelegramSettingsController:
                 return
 
             try:
-                await self._codex().select_model(model.model, effort)
+                await self._codex().select_model_for_provider(
+                    OPENAI_PROVIDER_ID,
+                    model.model,
+                    effort,
+                )
             except Exception as exc:
                 self._log_failure(
                     "Could not select Codex model and effort",
@@ -1079,7 +1177,11 @@ class TelegramSettingsController:
 
         if action == "r" and len(parts) == 3:
             try:
-                await self._codex().select_model(None, None)
+                await self._codex().select_model_for_provider(
+                    OPENAI_PROVIDER_ID,
+                    None,
+                    None,
+                )
                 picker.current_model, picker.current_effort = await self._codex().current_model_settings(
                     picker.models
                 )
@@ -1134,6 +1236,11 @@ class TelegramSettingsController:
 
     def _model_picker_text(self, picker: ModelPicker) -> str:
         codex = self._codex()
+        if picker.awaiting_openrouter_model:
+            message = self._text("models.label.openrouter_slug_prompt")
+            if codex.state.thread_id:
+                message += "\n" + self._text("models.values.provider_fork_notice")
+            return message
         if picker.effort_model_index is not None:
             model = picker.models[picker.effort_model_index]
             default_effort = (
@@ -1149,6 +1256,8 @@ class TelegramSettingsController:
         current_model = picker.current_model
         model_info = next((model for model in picker.models if model.model == current_model), None)
         current = model_info.display_name if model_info else current_model or self._text("common.values.default_codex_model")
+        if getattr(codex, "model_provider", OPENAI_PROVIDER_ID) == OPENROUTER_PROVIDER_ID:
+            current = self._text("models.values.openrouter_current", model=current)
         if picker.current_effort and (
             model_info is None
             or picker.current_effort != model_info.default_reasoning_effort
@@ -1174,6 +1283,12 @@ class TelegramSettingsController:
 
 
     def _model_picker_keyboard(self, picker: ModelPicker) -> dict[str, Any]:
+        if picker.awaiting_openrouter_model:
+            return {
+                "inline_keyboard": [[
+                    {"text": self._text("models.buttons.cancel_input"), "callback_data": f"m:{picker.token}:x"}
+                ]]
+            }
         selected_model = picker.current_model
         if picker.effort_model_index is not None:
             model = picker.models[picker.effort_model_index]
@@ -1221,6 +1336,12 @@ class TelegramSettingsController:
         rows = two_column_rows(model_buttons, 0)
 
         rows.append([{"text": self._text("models.buttons.reset"), "callback_data": f"m:{picker.token}:r"}])
+        if self._openrouter_enabled:
+            label = self._selected_button_label(
+                self._text("models.buttons.openrouter"),
+                getattr(self._codex(), "model_provider", OPENAI_PROVIDER_ID) == OPENROUTER_PROVIDER_ID,
+            )
+            rows.append([{"text": label, "callback_data": f"m:{picker.token}:o"}])
         page_count = self._model_page_count(picker)
         if page_count > 1:
             rows.append(

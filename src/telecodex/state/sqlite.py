@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 _APPLICATION_ID = 0x54434F44  # "TCOD"
 
 _SCHEMA = """
@@ -36,7 +36,8 @@ CREATE TABLE threads (
     thread_id TEXT PRIMARY KEY CHECK (length(thread_id) > 0),
     permission_mode TEXT CHECK (permission_mode IS NULL OR permission_mode IN ('ask', 'auto_review', 'full_access', 'read_only')),
     memory_mode TEXT CHECK (memory_mode IS NULL OR memory_mode IN ('enabled', 'disabled')),
-    managed_by_telecodex INTEGER NOT NULL CHECK (managed_by_telecodex IN (0, 1))
+    managed_by_telecodex INTEGER NOT NULL CHECK (managed_by_telecodex IN (0, 1)),
+    model_provider TEXT NOT NULL DEFAULT 'openai' CHECK (length(model_provider) BETWEEN 1 AND 128)
 );
 
 CREATE TABLE thread_token_usage (
@@ -51,6 +52,7 @@ CREATE TABLE user_contexts (
     thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
     cwd TEXT,
     selected_model TEXT,
+    model_provider TEXT NOT NULL DEFAULT 'openai' CHECK (length(model_provider) BETWEEN 1 AND 128),
     selected_effort TEXT,
     selected_service_tier TEXT,
     selected_memory_mode TEXT CHECK (selected_memory_mode IS NULL OR selected_memory_mode IN ('enabled', 'disabled')),
@@ -67,6 +69,7 @@ CREATE TABLE group_contexts (
     thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
     cwd TEXT,
     selected_model TEXT,
+    model_provider TEXT NOT NULL DEFAULT 'openai' CHECK (length(model_provider) BETWEEN 1 AND 128),
     selected_effort TEXT,
     selected_service_tier TEXT,
     selected_memory_mode TEXT CHECK (selected_memory_mode IS NULL OR selected_memory_mode IN ('enabled', 'disabled')),
@@ -233,6 +236,12 @@ class SQLiteStateBackend:
                 version = 7
             if version == 7:
                 self._migrate_v7_to_v8(connection)
+                version = 8
+            if version == 8:
+                self._migrate_v8_to_v9(connection)
+                version = 9
+            if version == 9:
+                self._migrate_v9_to_v10(connection)
         except Exception:
             connection.rollback()
             raise
@@ -307,6 +316,27 @@ class SQLiteStateBackend:
             "group_all_messages_to_codex IN (0, 1)))"
         )
         connection.execute("PRAGMA user_version = 8")
+        connection.commit()
+
+    def _migrate_v8_to_v9(self, connection: sqlite3.Connection) -> None:
+        self._create_pre_migration_backup(8)
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "ALTER TABLE threads ADD COLUMN model_provider TEXT NOT NULL DEFAULT 'openai' "
+            "CHECK (length(model_provider) BETWEEN 1 AND 128)"
+        )
+        connection.execute("PRAGMA user_version = 9")
+        connection.commit()
+
+    def _migrate_v9_to_v10(self, connection: sqlite3.Connection) -> None:
+        self._create_pre_migration_backup(9)
+        connection.execute("BEGIN IMMEDIATE")
+        for table in ("user_contexts", "group_contexts"):
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN model_provider TEXT NOT NULL DEFAULT 'openai' "
+                "CHECK (length(model_provider) BETWEEN 1 AND 128)"
+            )
+        connection.execute("PRAGMA user_version = 10")
         connection.commit()
 
     def _create_pre_migration_backup(self, schema_version: int) -> None:
@@ -507,7 +537,8 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
     for row in connection.execute(
         "SELECT user_id, thread_id, cwd, selected_model, selected_effort, selected_service_tier, "
         "selected_memory_mode, pending_skill_name, pending_skill_path, "
-        "default_permission_mode, language, output_mode, quiet_progress FROM user_contexts ORDER BY user_id"
+        "default_permission_mode, language, output_mode, quiet_progress, model_provider "
+        "FROM user_contexts ORDER BY user_id"
     ):
         (
             user_id,
@@ -523,6 +554,7 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
             language,
             output_mode,
             quiet_progress,
+            model_provider,
         ) = row
         users[str(user_id)] = _context_from_row(
             connection,
@@ -540,13 +572,14 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
             language,
             output_mode,
             bool(quiet_progress),
+            model_provider,
         )
 
     groups: dict[str, dict[str, Any]] = {}
     for row in connection.execute(
         "SELECT chat_id, thread_id, cwd, selected_model, selected_effort, selected_service_tier, "
         "selected_memory_mode, pending_skill_name, pending_skill_path, "
-        "default_permission_mode, language, output_mode, quiet_progress, title, attached, "
+        "default_permission_mode, language, output_mode, quiet_progress, model_provider, title, attached, "
         "all_messages_to_codex, pending_setup_user_id, pending_setup_title "
         "FROM group_contexts ORDER BY chat_id"
     ):
@@ -564,6 +597,7 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
             language,
             output_mode,
             quiet_progress,
+            model_provider,
             title,
             attached,
             all_messages_to_codex,
@@ -586,6 +620,7 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
             language,
             output_mode,
             bool(quiet_progress),
+            model_provider,
         )
         group.update(
             {
@@ -606,8 +641,9 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
         groups[str(chat_id)] = group
 
     threads: dict[str, dict[str, Any]] = {}
-    for thread_id, permission_mode, memory_mode, managed in connection.execute(
-        "SELECT thread_id, permission_mode, memory_mode, managed_by_telecodex FROM threads ORDER BY thread_id"
+    for thread_id, permission_mode, memory_mode, managed, model_provider in connection.execute(
+        "SELECT thread_id, permission_mode, memory_mode, managed_by_telecodex, model_provider "
+        "FROM threads ORDER BY thread_id"
     ):
         usage = {
             key: value
@@ -620,6 +656,7 @@ def _read_state(connection: sqlite3.Connection) -> dict[str, Any]:
             "permission_mode": permission_mode,
             "memory_mode": memory_mode,
             "managed_by_telecodex": bool(managed),
+            "model_provider": model_provider,
             "token_usage": usage or None,
         }
 
@@ -681,6 +718,7 @@ def _context_from_row(
     language: str,
     output_mode: str,
     quiet_progress: bool,
+    model_provider: str,
 ) -> dict[str, Any]:
     turn_table = "user_pending_turns" if kind == "user" else "group_pending_turns"
     prompt_table = "user_pending_prompt_messages" if kind == "user" else "group_pending_prompt_messages"
@@ -725,6 +763,7 @@ def _context_from_row(
         "pending_turn": pending_turn,
         "output_mode": output_mode,
         "quiet_progress": quiet_progress,
+        "model_provider": model_provider,
     }
 
 
@@ -741,6 +780,7 @@ def _replace_state(connection: sqlite3.Connection, state: dict[str, Any]) -> Non
                         "permission_mode": None,
                         "memory_mode": None,
                         "managed_by_telecodex": False,
+                        "model_provider": "openai",
                         "token_usage": None,
                     }
 
@@ -775,13 +815,14 @@ def _replace_state(connection: sqlite3.Connection, state: dict[str, Any]) -> Non
 
     for thread_id, thread in threads.items():
         connection.execute(
-            "INSERT INTO threads(thread_id, permission_mode, memory_mode, managed_by_telecodex) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO threads(thread_id, permission_mode, memory_mode, managed_by_telecodex, model_provider) "
+            "VALUES (?, ?, ?, ?, ?)",
             (
                 thread_id,
                 thread["permission_mode"],
                 thread.get("memory_mode"),
                 int(thread["managed_by_telecodex"]),
+                thread.get("model_provider", "openai"),
             ),
         )
         for usage_key, usage_value in (thread["token_usage"] or {}).items():
@@ -795,8 +836,8 @@ def _replace_state(connection: sqlite3.Connection, state: dict[str, Any]) -> Non
         connection.execute(
             "INSERT INTO user_contexts(user_id, thread_id, cwd, selected_model, selected_effort, "
             "selected_service_tier, selected_memory_mode, pending_skill_name, pending_skill_path, "
-            "default_permission_mode, language, output_mode, quiet_progress) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "default_permission_mode, language, output_mode, quiet_progress, model_provider) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             _context_values(user_id, context),
         )
         _insert_pending_turn(connection, "user", user_id, context.get("pending_turn"))
@@ -806,10 +847,10 @@ def _replace_state(connection: sqlite3.Connection, state: dict[str, Any]) -> Non
         connection.execute(
             "INSERT INTO group_contexts(chat_id, thread_id, cwd, selected_model, selected_effort, "
             "selected_service_tier, selected_memory_mode, pending_skill_name, pending_skill_path, "
-            "default_permission_mode, language, output_mode, quiet_progress, title, attached, "
+            "default_permission_mode, language, output_mode, quiet_progress, model_provider, title, attached, "
             "all_messages_to_codex, "
             "pending_setup_user_id, pending_setup_title) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 *_context_values(chat_id, context),
                 context["title"],
@@ -849,6 +890,7 @@ def _context_values(context_id: int, context: dict[str, Any]) -> tuple[Any, ...]
         context["language"],
         context["output_mode"],
         int(context["quiet_progress"]),
+        context["model_provider"],
     )
 
 

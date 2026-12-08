@@ -17,10 +17,12 @@ from telecodex.codex.rpc import EventHandler, JsonRpcProcess, ServerRequestHandl
 from telecodex.logging_config import log_exception
 
 logger = logging.getLogger(__name__)
+OPENAI_PROVIDER_ID = "openai"
+OPENROUTER_PROVIDER_ID = "ori_openrouter"
 
 
 class CodexAuthenticationError(RuntimeError):
-    """The native Codex login is missing or does not use a ChatGPT account."""
+    """Codex app-server authentication or provider setup failed."""
 
 
 class CodexAppServer:
@@ -31,12 +33,18 @@ class CodexAppServer:
         on_event: EventHandler,
         on_server_request: ServerRequestHandler,
         mcp_env_vars: tuple[str, ...] = (),
+        provider_id: str = OPENAI_PROVIDER_ID,
+        ori_bin: str | None = None,
+        openrouter_base_url: str = "https://openrouter.ai/api/v1",
     ) -> None:
         self.codex_bin = codex_bin
         self.network_access = network_access
         self.on_event = on_event
         self.on_server_request = on_server_request
         self.mcp_env_vars = mcp_env_vars
+        self.provider_id = provider_id
+        self.ori_bin = ori_bin
+        self.openrouter_base_url = openrouter_base_url
         self.rpc: JsonRpcProcess | None = None
         self.account: dict[str, Any] | None = None
 
@@ -82,6 +90,8 @@ class CodexAppServer:
             "-c",
             f"permissions.{WORKSPACE_PERMISSION_PROFILE}.network.enabled={str(self.network_access).lower()}",
         ]
+        for override in self._provider_config_overrides():
+            command.extend(["-c", override])
         for override in self._permission_profile_overrides():
             command.extend(["-c", override])
         self.rpc = await JsonRpcProcess.start(
@@ -111,22 +121,33 @@ class CodexAppServer:
             )
             account = account_result.get("account")
             account_type = account.get("type") if isinstance(account, dict) else None
-            if account_type == "apiKey":
-                raise CodexAuthenticationError(
-                    "Codex is using an API key. TeleCodex requires ChatGPT sign-in to avoid API billing; "
-                    "run `codex login` as the TeleCodex service user and choose ChatGPT sign-in."
-                )
-            if account_type != "chatgpt":
-                raise CodexAuthenticationError(
-                    "No ChatGPT sign-in is available to TeleCodex. Run `codex login status` and, if needed, "
-                    "`codex login` as the same Unix user that runs TeleCodex."
-                )
-            if account_result.get("requiresOpenaiAuth") is not True:
-                raise CodexAuthenticationError(
-                    "The active Codex model provider is not using ChatGPT authentication. "
-                    "Check the provider settings in the same user's Codex configuration."
-                )
-            self.account = account
+            requires_openai_auth = account_result.get("requiresOpenaiAuth")
+            if self.provider_id == OPENAI_PROVIDER_ID:
+                if account_type == "apiKey":
+                    raise CodexAuthenticationError(
+                        "Codex is using an API key. TeleCodex requires ChatGPT sign-in to avoid API billing; "
+                        "run `codex login` as the TeleCodex service user and choose ChatGPT sign-in."
+                    )
+                if account_type != "chatgpt":
+                    raise CodexAuthenticationError(
+                        "No ChatGPT sign-in is available to TeleCodex. Run `codex login status` and, if needed, "
+                        "`codex login` as the same Unix user that runs TeleCodex."
+                    )
+                if requires_openai_auth is not True:
+                    raise CodexAuthenticationError(
+                        "The active Codex model provider is not using ChatGPT authentication. "
+                        "Check the provider settings in the same user's Codex configuration."
+                    )
+            elif self.provider_id == OPENROUTER_PROVIDER_ID:
+                if not self.ori_bin:
+                    raise CodexAuthenticationError("The Ori CLI is required for OpenRouter conversations.")
+                if requires_openai_auth is not False:
+                    raise CodexAuthenticationError(
+                        "The OpenRouter Codex provider did not disable OpenAI authentication."
+                    )
+            else:
+                raise CodexAuthenticationError(f"Unsupported Codex model provider: {self.provider_id}")
+            self.account = account if isinstance(account, dict) else None
         except Exception as exc:
             log_exception(
                 logger,
@@ -137,10 +158,27 @@ class CodexAppServer:
             await self.stop()
             raise
         logger.info(
-            "Codex app-server initialized with ChatGPT authentication",
-            extra={"event": "codex.app_server.initialized"},
+            "Codex app-server initialized",
+            extra={"event": "codex.app_server.initialized", "model_provider": self.provider_id},
         )
         return self.rpc
+
+    def _provider_config_overrides(self) -> list[str]:
+        if self.provider_id == OPENAI_PROVIDER_ID:
+            return []
+        if self.provider_id != OPENROUTER_PROVIDER_ID:
+            raise CodexAuthenticationError(f"Unsupported Codex model provider: {self.provider_id}")
+        if not self.ori_bin:
+            raise CodexAuthenticationError("The Ori CLI is required for OpenRouter conversations.")
+        return [
+            f'model_provider="{OPENROUTER_PROVIDER_ID}"',
+            f'model_providers.{OPENROUTER_PROVIDER_ID}.name="OpenRouter"',
+            f"model_providers.{OPENROUTER_PROVIDER_ID}.base_url={json.dumps(self.openrouter_base_url)}",
+            f'model_providers.{OPENROUTER_PROVIDER_ID}.wire_api="responses"',
+            f'model_providers.{OPENROUTER_PROVIDER_ID}.supports_websockets=false',
+            f'model_providers.{OPENROUTER_PROVIDER_ID}.auth.command={json.dumps(self.ori_bin)}',
+            f'model_providers.{OPENROUTER_PROVIDER_ID}.auth.args=["--ori-harness-credential-helper","codex"]',
+        ]
 
     def _filesystem_profile_override(self) -> str:
         rules = {

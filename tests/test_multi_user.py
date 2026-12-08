@@ -33,6 +33,103 @@ from multi_user_test_support import (
 )
 
 class MultiUserConfigTests(unittest.TestCase):
+    def test_load_config_keeps_openrouter_disabled_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            environment = {
+                "TELEGRAM_BOT_TOKEN": "test-token",
+                "TELEGRAM_ALLOWED_USER_IDS": "101",
+                "CODEX_WORKSPACE_ROOT": temp_dir,
+                "CODEX_BIN": "/bin/true",
+                "XDG_STATE_HOME": temp_dir,
+            }
+            with patch("telecodex.config.load_dotenv"), patch.dict("os.environ", environment, clear=True):
+                config = load_config()
+
+        self.assertFalse(config.codex_openrouter_enabled)
+
+    def test_load_config_requires_ori_when_openrouter_is_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            environment = {
+                "TELEGRAM_BOT_TOKEN": "test-token",
+                "TELEGRAM_ALLOWED_USER_IDS": "101",
+                "CODEX_WORKSPACE_ROOT": temp_dir,
+                "CODEX_BIN": "/bin/true",
+                "XDG_STATE_HOME": temp_dir,
+                "CODEX_OPENROUTER_ENABLED": "true",
+            }
+            with patch("telecodex.config.load_dotenv"), patch("telecodex.config.shutil.which", return_value=None):
+                with patch.dict("os.environ", environment, clear=True):
+                    with self.assertRaisesRegex(ValueError, "Ori CLI"):
+                        load_config()
+
+    def test_load_config_accepts_openrouter_with_ori(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            environment = {
+                "TELEGRAM_BOT_TOKEN": "test-token",
+                "TELEGRAM_ALLOWED_USER_IDS": "101",
+                "CODEX_WORKSPACE_ROOT": temp_dir,
+                "CODEX_BIN": "/bin/true",
+                "XDG_STATE_HOME": temp_dir,
+                "CODEX_OPENROUTER_ENABLED": "yes",
+            }
+            with (
+                patch("telecodex.config.load_dotenv"),
+                patch("telecodex.config.shutil.which", return_value="/bin/ori"),
+                patch(
+                    "telecodex.config._openrouter_base_url_from_ori",
+                    return_value="https://openrouter.ai/api/v1",
+                ),
+            ):
+                with patch.dict("os.environ", environment, clear=True):
+                    config = load_config()
+
+        self.assertTrue(config.codex_openrouter_enabled)
+        self.assertEqual(config.ori_bin, "/bin/ori")
+        self.assertEqual(config.openrouter_base_url, "https://openrouter.ai/api/v1")
+
+    def test_ori_endpoint_supports_regional_https_url(self) -> None:
+        from subprocess import CompletedProcess
+
+        from telecodex.config import _openrouter_base_url_from_ori
+
+        response = CompletedProcess(
+            args=["ori", "auth", "--json"],
+            returncode=0,
+            stdout='{"ok":true,"data":{"authenticated":true,"endpoint":"https://eu.openrouter.ai/api/v1/"}}',
+            stderr="",
+        )
+        with patch("telecodex.config.subprocess.run", return_value=response):
+            endpoint = _openrouter_base_url_from_ori("/bin/ori")
+
+        self.assertEqual(endpoint, "https://eu.openrouter.ai/api/v1")
+
+    def test_ori_endpoint_probe_does_not_inherit_secrets(self) -> None:
+        from telecodex.config import _ori_auth_environment
+
+        with patch.dict(
+            "os.environ",
+            {
+                "PATH": "/bin",
+                "HOME": "/tmp/home",
+                "CODEX_HOME": "/tmp/codex",
+                "ORI_CREDENTIAL_STORAGE": "file",
+                "OPENROUTER_API_KEY": "secret-key",
+                "TELEGRAM_BOT_TOKEN": "secret-token",
+            },
+            clear=True,
+        ):
+            environment = _ori_auth_environment()
+
+        self.assertEqual(
+            environment,
+            {
+                "PATH": "/bin",
+                "HOME": "/tmp/home",
+                "CODEX_HOME": "/tmp/codex",
+                "ORI_CREDENTIAL_STORAGE": "file",
+            },
+        )
+
     def test_load_config_reads_local_audio_transcription_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             environment = {

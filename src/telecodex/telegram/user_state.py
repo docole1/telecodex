@@ -48,6 +48,7 @@ class PendingThreadSwitch:
     picker_index: int | None = None
     source_thread_id: str | None = None
     new_chat_defaults: NewChatDefaults | None = None
+    model_provider: str | None = None
 
 
 @dataclass(frozen=True)

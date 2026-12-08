@@ -11,7 +11,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from telecodex.codex.command_prompts import GOAL_CONTINUATION_PROMPT
-from telecodex.codex.app_server import CodexAppServer
+from telecodex.codex.app_server import (
+    OPENAI_PROVIDER_ID,
+    OPENROUTER_PROVIDER_ID,
+    CodexAppServer,
+)
 from telecodex.codex.mcp import McpServer
 from telecodex.codex.mcp_session import CodexMcpSession
 from telecodex.codex.settings import CodexSettings
@@ -90,6 +94,8 @@ class CodexSession:
         self.config = config
         self.state_store = state_store
         self.state = state_store.load()
+        thread_state = state_store.load_thread(self.state.thread_id) if self.state.thread_id else None
+        initial_provider = thread_state.model_provider if thread_state else self.state.model_provider
         self.on_status = on_status
         self.on_command_completed = on_command_completed
         self.on_finished = on_finished
@@ -147,9 +153,16 @@ class CodexSession:
                 on_event=self._on_event,
                 on_server_request=self._on_server_request,
                 mcp_env_vars=config.mcp_env_vars,
+                provider_id=initial_provider,
+                ori_bin=config.ori_bin,
+                openrouter_base_url=(
+                    config.openrouter_base_url or "https://openrouter.ai/api/v1"
+                ),
             )
         else:
             self.app_server = app_server_factory(self._on_event, self._on_server_request)
+            if not hasattr(self.app_server, "provider_id"):
+                self.app_server.provider_id = initial_provider
         self.mcp_manager = CodexMcpSession(
             config=config,
             app_server=self.app_server,
@@ -941,7 +954,44 @@ class CodexSession:
 
 
     async def list_models(self) -> list[CodexModel]:
+        await self.refresh_thread_provider()
         return await self.settings_manager.list_models()
+
+    async def refresh_thread_provider(self) -> None:
+        thread_id = self.state.thread_id
+        if not thread_id:
+            await self._ensure_app_server()
+            return
+        await self._ensure_app_server()
+        try:
+            detail = await self.app_server.request(
+                "thread/read",
+                {"threadId": thread_id},
+                timeout_seconds=30,
+            )
+        except RpcError as exc:
+            if "no rollout found for thread id" in str(exc).lower():
+                return
+            raise
+        self._capture_thread_settings(detail)
+        thread = detail.get("thread")
+        provider_id = thread.get("modelProvider") if isinstance(thread, dict) else None
+        if not isinstance(provider_id, str) or not provider_id:
+            return
+        if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+            raise RuntimeError(f"This Codex chat uses an unsupported provider: {provider_id}")
+        if provider_id == self.model_provider:
+            return
+        await self.app_server.stop()
+        self.app_server.provider_id = provider_id
+        self._loaded_thread_id = None
+        await self.app_server.start()
+        detail = await self.app_server.request(
+            "thread/read",
+            {"threadId": thread_id},
+            timeout_seconds=30,
+        )
+        self._capture_thread_settings(detail)
 
     async def current_model_settings(self, models: list[CodexModel]) -> tuple[str | None, str | None]:
         return await self.settings_manager.current_model_settings(models)
@@ -1000,6 +1050,49 @@ class CodexSession:
     async def select_model(self, model: str | None, effort: str | None=None) -> None:
         await self.settings_manager.select_model(model, effort)
 
+    async def select_model_for_provider(
+        self,
+        provider_id: str,
+        model: str | None,
+        effort: str | None = None,
+    ) -> None:
+        if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+            raise RuntimeError(f"Unsupported Codex model provider: {provider_id}")
+        if provider_id == OPENROUTER_PROVIDER_ID and not self.config.codex_openrouter_enabled:
+            raise RuntimeError("OpenRouter model selection is disabled")
+        source_provider = self._thread_model_provider()
+        if self.state.thread_id and provider_id != source_provider:
+            await self._wait_for_turn_completion()
+            if self.is_busy:
+                raise CodexChatBusyError("The Codex chat is busy")
+            await self.fork_thread_by_id(
+                self.state.thread_id,
+                self.working_directory,
+                model_provider=provider_id,
+                model=model,
+                effort=effort,
+                update_model=True,
+            )
+            return
+
+        previous_provider = self.model_provider
+        previous_context_provider = self.state.model_provider
+        if provider_id != previous_provider:
+            await self._wait_for_turn_completion()
+            if self.is_busy:
+                raise CodexChatBusyError("The Codex chat is busy")
+            await self._set_model_provider(provider_id)
+        self.state.model_provider = provider_id
+        try:
+            await self.settings_manager.select_model(model, effort)
+        except Exception:
+            self.state.model_provider = previous_context_provider
+            self.state_store.save(self.state)
+            if provider_id != previous_provider:
+                await self._set_model_provider(previous_provider)
+            raise
+        self.state_store.save(self.state)
+
     def _effective_model(self) -> str | None:
         return self.settings_manager._effective_model()
 
@@ -1021,6 +1114,20 @@ class CodexSession:
 
     def _capture_thread_settings(self, response: dict[str, Any]) -> None:
         self.settings_manager._capture_thread_settings(response)
+        thread = response.get("thread")
+        if not isinstance(thread, dict):
+            return
+        provider_id = thread.get("modelProvider")
+        thread_id = thread.get("id") or self.state.thread_id
+        if not isinstance(provider_id, str) or not provider_id or not isinstance(thread_id, str):
+            return
+        thread_state = self.state_store.load_thread(thread_id)
+        if thread_state.model_provider != provider_id:
+            thread_state.model_provider = provider_id
+            self.state_store.save_thread(thread_id, thread_state)
+        if self.state.thread_id == thread_id and self.state.model_provider != provider_id:
+            self.state.model_provider = provider_id
+            self.state_store.save(self.state)
 
     @property
     def pending_turn(self) -> PendingTurnState | None:
@@ -1745,6 +1852,7 @@ class CodexSession:
         cwd_value = thread.get("cwd") or result.get("cwd") or self.state.cwd
         cwd = self._validated_workspace_path(Path(cwd_value)) if isinstance(cwd_value, str) else self.working_directory
         self.state.thread_id = forked_thread_id
+        self.state.model_provider = self.model_provider
         self._goal = None
         self._goal_thread_id = None
         self._goal_prompt_message_id = None
@@ -1755,6 +1863,7 @@ class CodexSession:
                 permission_mode=source_state.permission_mode,
                 memory_mode=source_state.memory_mode,
                 managed_by_telecodex=source_state.managed_by_telecodex,
+                model_provider=self.model_provider,
                 token_usage=(dict(source_state.token_usage) if source_state.token_usage else None),
             ),
         )
@@ -1783,56 +1892,128 @@ class CodexSession:
         await self._unsubscribe_thread()
         return forked_thread_id
 
-    async def fork_thread_by_id(self, source_thread_id: str, cwd: Path) -> str:
+    async def fork_thread_by_id(
+        self,
+        source_thread_id: str,
+        cwd: Path,
+        *,
+        model_provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        update_model: bool = False,
+    ) -> str:
         """Fork a listed thread directly, without first resuming its active writer."""
         await self._wait_for_turn_completion()
         if self.is_busy:
             raise RuntimeError("The Codex chat is busy")
         cwd = self._validated_workspace_path(cwd)
+        target_provider = model_provider or self.model_provider
+        if target_provider not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+            raise RuntimeError(f"Unsupported Codex model provider: {target_provider}")
+        previous_provider = self.model_provider
+        previous_thread_id = self.state.thread_id
+        previous_cwd = self.state.cwd
+        previous_context_provider = self.state.model_provider
+        previous_model = self.state.selected_model
+        previous_effort = self.state.selected_effort
+        previous_service_tier = self.state.selected_service_tier
+        previous_settings = self.settings_manager.snapshot_thread_settings()
+        previous_goal = self._goal
+        previous_goal_thread_id = self._goal_thread_id
+        previous_goal_prompt_message_id = self._goal_prompt_message_id
+        forked_thread_id: str | None = None
         goal_state_known = self._goal_thread_id == source_thread_id
         source_goal = self._goal if goal_state_known else None
 
-        await self.app_server.stop()
-        self._loaded_thread_id = None
-        self._clear_turn_messages()
-        await self._ensure_app_server()
-
-        if not goal_state_known:
-            try:
-                source_goal = await self._read_goal(source_thread_id)
-            except Exception as exc:
-                logger.debug(
-                    "Could not read Goal state before forking a listed Codex thread",
-                    extra={
-                        "event": "codex.goal.fork_source_read_failed",
-                        "error_type": type(exc).__name__,
-                        **self._thread_log_fields(source_thread_id),
-                    },
-                )
-
         source_state = self.state_store.load_thread(source_thread_id)
         fork_params: dict[str, Any] = {"threadId": source_thread_id, "excludeTurns": True}
-        if source_goal is not None and source_goal.status == "active":
-            fork_params["deferGoalContinuation"] = True
         try:
+            await self.app_server.stop()
+            self.app_server.provider_id = target_provider
+            self._loaded_thread_id = None
+            self._clear_turn_messages()
+            await self.app_server.start()
+
+            if target_provider != previous_provider:
+                await self.app_server.request(
+                    "thread/read",
+                    {"threadId": source_thread_id},
+                    timeout_seconds=30,
+                )
+            if not goal_state_known:
+                try:
+                    source_goal = await self._read_goal(source_thread_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Could not read Goal state before forking a Codex thread",
+                        extra={
+                            "event": "codex.goal.fork_source_read_failed",
+                            "error_type": type(exc).__name__,
+                            **self._thread_log_fields(source_thread_id),
+                        },
+                    )
+            if source_goal is not None and source_goal.status == "active":
+                fork_params["deferGoalContinuation"] = True
             result = await self.app_server.request(
                 "thread/fork",
                 fork_params,
                 timeout_seconds=90,
             )
+            thread = result.get("thread")
+            if not isinstance(thread, dict):
+                raise RuntimeError("Codex app-server did not return the forked thread")
+            forked_thread_id = thread.get("id")
+            if not isinstance(forked_thread_id, str) or not forked_thread_id:
+                raise RuntimeError("Codex app-server did not return the forked thread ID")
+
+            if update_model:
+                target_model = model if model is not None else self.config.codex_model
+                await self.app_server.request(
+                    "thread/settings/update",
+                    {
+                        "threadId": forked_thread_id,
+                        "model": target_model,
+                        "effort": effort,
+                        "serviceTier": None,
+                    },
+                    timeout_seconds=30,
+                )
         except RpcError as exc:
+            await self._rollback_model_provider_fork(
+                forked_thread_id,
+                previous_provider,
+                previous_thread_id,
+                previous_cwd,
+                previous_context_provider,
+                previous_model,
+                previous_effort,
+                previous_service_tier,
+                previous_settings,
+                previous_goal,
+                previous_goal_thread_id,
+                previous_goal_prompt_message_id,
+            )
             if _is_active_thread_writer_error(exc):
                 raise ActiveThreadWriterError(
                     "The selected Codex chat is still active in another session"
                 ) from exc
             raise
-
-        thread = result.get("thread")
-        if not isinstance(thread, dict):
-            raise RuntimeError("Codex app-server did not return the forked thread")
-        forked_thread_id = thread.get("id")
-        if not isinstance(forked_thread_id, str) or not forked_thread_id:
-            raise RuntimeError("Codex app-server did not return the forked thread ID")
+        except Exception:
+            await self._rollback_model_provider_fork(
+                forked_thread_id,
+                previous_provider,
+                previous_thread_id,
+                previous_cwd,
+                previous_context_provider,
+                previous_model,
+                previous_effort,
+                previous_service_tier,
+                previous_settings,
+                previous_goal,
+                previous_goal_thread_id,
+                previous_goal_prompt_message_id,
+            )
+            raise
 
         cwd_value = thread.get("cwd") or result.get("cwd")
         forked_cwd = (
@@ -1841,16 +2022,25 @@ class CodexSession:
             else cwd
         )
         self.state.thread_id = forked_thread_id
+        self.state.model_provider = target_provider
         self._goal = None
         self._goal_thread_id = None
         self._goal_prompt_message_id = None
         self.state.cwd = str(forked_cwd)
+        if update_model:
+            self.state.selected_model = model
+            self.state.selected_effort = effort
+            self.state.selected_service_tier = None
+            self.settings_manager._thread_model = model if model is not None else self.config.codex_model
+            self.settings_manager._thread_effort = effort
+            self.settings_manager._thread_service_tier = None
         self.state_store.save_thread(
             forked_thread_id,
             ThreadRuntimeState(
                 permission_mode=source_state.permission_mode,
                 memory_mode=source_state.memory_mode,
                 managed_by_telecodex=source_state.managed_by_telecodex,
+                model_provider=target_provider,
                 token_usage=(dict(source_state.token_usage) if source_state.token_usage else None),
             ),
         )
@@ -1877,6 +2067,52 @@ class CodexSession:
             await self.set_goal_status("active")
         await self._unsubscribe_thread()
         return forked_thread_id
+
+    async def _rollback_model_provider_fork(
+        self,
+        forked_thread_id: str | None,
+        provider_id: str,
+        thread_id: str | None,
+        cwd: str | None,
+        context_provider: str,
+        model: str | None,
+        effort: str | None,
+        service_tier: str | None,
+        thread_settings: tuple[str, str | None, str | None, str | None],
+        goal: CodexGoal | None,
+        goal_thread_id: str | None,
+        goal_prompt_message_id: int | None,
+    ) -> None:
+        if forked_thread_id and self.app_server.is_running:
+            try:
+                await self.app_server.request(
+                    "thread/delete",
+                    {"threadId": forked_thread_id},
+                    timeout_seconds=30,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not remove a failed provider-switch fork",
+                    extra={
+                        "event": "codex.thread.provider_fork_cleanup_failed",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+        await self.app_server.stop()
+        self.app_server.provider_id = provider_id
+        self.state.thread_id = thread_id
+        self.state.cwd = cwd
+        self.state.model_provider = context_provider
+        self.state.selected_model = model
+        self.state.selected_effort = effort
+        self.state.selected_service_tier = service_tier
+        self.settings_manager.restore_thread_settings(thread_settings)
+        self._loaded_thread_id = None
+        self._clear_turn_messages()
+        self._goal = goal
+        self._goal_thread_id = goal_thread_id
+        self._goal_prompt_message_id = goal_prompt_message_id
+        self.state_store.save(self.state)
 
     async def compact_thread(self) -> None:
         if not self.state.thread_id:
@@ -2807,11 +3043,13 @@ class CodexSession:
             await self._interrupt_before_thread_switch("new_thread")
             self.active_turn_id = None
         await self.app_server.stop()
+        self.app_server.provider_id = OPENAI_PROVIDER_ID
         self._loaded_thread_id = None
         self._clear_turn_messages()
         self._clear_active_command_executions()
         self.settings_manager.reset_thread_settings()
         self.state.thread_id = None
+        self.state.model_provider = OPENAI_PROVIDER_ID
         if new_chat_defaults is not None:
             self.state.selected_model = new_chat_defaults.selected_model
             self.state.selected_effort = new_chat_defaults.selected_effort
@@ -2830,19 +3068,32 @@ class CodexSession:
         self.state.cwd = str(cwd)
         self.state_store.save(self.state)
 
-    async def select_thread(self, thread_id: str, cwd: Path, *, force: bool = False) -> None:
+    async def select_thread(
+        self,
+        thread_id: str,
+        cwd: Path,
+        *,
+        force: bool = False,
+        model_provider: str | None = None,
+    ) -> None:
         if not force:
             await self._wait_for_turn_completion()
         cwd = self._validated_workspace_path(cwd)
         if self.is_busy:
             await self._interrupt_before_thread_switch("select_thread")
             self.active_turn_id = None
+        target_provider = model_provider or self.state_store.load_thread(thread_id).model_provider
+        if target_provider not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+            raise RuntimeError(f"This Codex chat uses an unsupported provider: {target_provider}")
+        previous_provider = self.model_provider
         await self.app_server.stop()
+        self.app_server.provider_id = target_provider
         self._loaded_thread_id = None
         self._clear_turn_messages()
         self._clear_active_command_executions()
         previous_thread_id = self.state.thread_id
         previous_cwd = self.state.cwd
+        previous_context_provider = self.state.model_provider
         previous_goal = self._goal
         previous_goal_thread_id = self._goal_thread_id
         previous_goal_prompt_message_id = self._goal_prompt_message_id
@@ -2851,17 +3102,24 @@ class CodexSession:
         self._goal_prompt_message_id = None
         previous_thread_settings = self.settings_manager.snapshot_thread_settings()
         self.settings_manager.reset_thread_settings()
+        if model_provider is not None:
+            selected_thread_state = self.state_store.load_thread(thread_id)
+            selected_thread_state.model_provider = target_provider
+            self.state_store.save_thread(thread_id, selected_thread_state)
         self.state.thread_id = thread_id
         self.state.cwd = str(cwd)
+        self.state.model_provider = target_provider
         self.state_store.save(self.state)
         try:
             await self._ensure_thread(create_if_missing=False)
             await self._unsubscribe_thread(source="thread_selected")
         except Exception:
             await self.app_server.stop()
+            self.app_server.provider_id = previous_provider
             self._loaded_thread_id = None
             self.state.thread_id = previous_thread_id
             self.state.cwd = previous_cwd
+            self.state.model_provider = previous_context_provider
             self.settings_manager.restore_thread_settings(previous_thread_settings)
             self._goal = previous_goal
             self._goal_thread_id = previous_goal_thread_id
@@ -2878,6 +3136,7 @@ class CodexSession:
             params: dict[str, Any] = {
                 "limit": 100,
                 "sortKey": "updated_at",
+                "modelProviders": [],
                 "sourceKinds": ["cli", "vscode", "appServer"],
                 "archived": False,
             }
@@ -2913,6 +3172,11 @@ class CodexSession:
                             else None
                         ),
                         source=source if isinstance(source, str) else None,
+                        model_provider=(
+                            raw_thread.get("modelProvider")
+                            if isinstance(raw_thread.get("modelProvider"), str)
+                            else self.state_store.load_thread(thread_id).model_provider
+                        ),
                     )
                 )
             next_cursor = result.get("nextCursor")
@@ -3177,6 +3441,13 @@ class CodexSession:
     async def _ensure_thread(self, *, create_if_missing: bool = True) -> None:
         self._sync_persisted_thread_selection()
         async with self._ready_lock:
+            provider_id = self._thread_model_provider()
+            if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+                raise RuntimeError(f"This Codex chat uses an unsupported provider: {provider_id}")
+            if provider_id != self.model_provider:
+                await self.app_server.stop()
+                self.app_server.provider_id = provider_id
+                self._loaded_thread_id = None
             if not self.app_server.is_running:
                 await self.app_server.start()
                 self._loaded_thread_id = None
@@ -3185,17 +3456,57 @@ class CodexSession:
                 if self._loaded_thread_id == self.state.thread_id:
                     return
                 thread_id = self.state.thread_id
+                thread_detail: dict[str, Any] | None = None
+                try:
+                    thread_detail = await self.app_server.request(
+                        "thread/read",
+                        {"threadId": thread_id},
+                        timeout_seconds=30,
+                    )
+                except RpcError as exc:
+                    if "no rollout found for thread id" not in str(exc).lower():
+                        logger.debug(
+                            "Could not inspect provider metadata before resuming a Codex thread",
+                            extra={
+                                "event": "codex.thread.provider_read_failed",
+                                "rpc_code": exc.code,
+                                **self._thread_log_fields(thread_id),
+                            },
+                        )
+                if thread_detail is not None:
+                    self._capture_thread_settings(thread_detail)
+                    thread_summary = thread_detail.get("thread")
+                    provider_id = (
+                        thread_summary.get("modelProvider")
+                        if isinstance(thread_summary, dict)
+                        else None
+                    )
+                    if isinstance(provider_id, str) and provider_id:
+                        if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+                            raise RuntimeError(f"This Codex chat uses an unsupported provider: {provider_id}")
+                        thread_state = self.state_store.load_thread(thread_id)
+                        if thread_state.model_provider != provider_id:
+                            thread_state.model_provider = provider_id
+                            self.state_store.save_thread(thread_id, thread_state)
+                        if self.state.model_provider != provider_id:
+                            self.state.model_provider = provider_id
+                            self.state_store.save(self.state)
+                        if provider_id != self.model_provider:
+                            await self.app_server.stop()
+                            self.app_server.provider_id = provider_id
+                            await self.app_server.start()
                 try:
                     result = await self._resume_thread(thread_id)
                     self._capture_thread_settings(result)
                     thread = result.get("thread", {})
                     cwd = thread.get("cwd") if isinstance(thread, dict) else None
-                    if not isinstance(cwd, str):
-                        detail = await self.app_server.request(
-                            "thread/read", {"threadId": thread_id}
+                    if not isinstance(cwd, str) and thread_detail is None:
+                        thread_detail = await self.app_server.request(
+                            "thread/read", {"threadId": thread_id}, timeout_seconds=30
                         )
-                        self._capture_thread_settings(detail)
-                        thread = detail.get("thread", {})
+                        self._capture_thread_settings(thread_detail)
+                    if not isinstance(cwd, str) and thread_detail is not None:
+                        thread = thread_detail.get("thread", {})
                         cwd = thread.get("cwd") if isinstance(thread, dict) else None
                     if isinstance(cwd, str):
                         self.state.cwd = str(self._validated_workspace_path(Path(cwd)))
@@ -3335,17 +3646,44 @@ class CodexSession:
                     permission_mode=mode,
                     memory_mode=memory_mode,
                     managed_by_telecodex=True,
+                    model_provider=self.model_provider,
                 ),
             )
             self.state_store.save(self.state)
 
     async def _ensure_app_server(self) -> None:
         async with self._ready_lock:
+            provider_id = self._thread_model_provider()
+            if provider_id != self.model_provider:
+                await self.app_server.stop()
+                self.app_server.provider_id = provider_id
+                self._loaded_thread_id = None
             if not self.app_server.is_running:
                 await self.app_server.start()
                 self._loaded_thread_id = None
                 self._goal = None
                 self._goal_thread_id = None
+
+    def _thread_model_provider(self, thread_id: str | None = None) -> str:
+        selected_thread_id = thread_id or self.state.thread_id
+        if not selected_thread_id:
+            return self.state.model_provider
+        return self.state_store.load_thread(selected_thread_id).model_provider
+
+    @property
+    def model_provider(self) -> str:
+        return getattr(self.app_server, "provider_id", OPENAI_PROVIDER_ID)
+
+    async def _set_model_provider(self, provider_id: str) -> None:
+        if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+            raise RuntimeError(f"Unsupported Codex model provider: {provider_id}")
+        if provider_id == self.model_provider:
+            return
+        await self.app_server.stop()
+        self.app_server.provider_id = provider_id
+        self._loaded_thread_id = None
+        self._goal = None
+        self._goal_thread_id = None
 
     async def _resume_thread(self, thread_id: str) -> dict[str, Any]:
         closing_deadline = monotonic() + 5

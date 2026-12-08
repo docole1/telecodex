@@ -117,6 +117,7 @@ class FakeShellSession:
 class FakeCodex:
     def __init__(self, workspace: Path) -> None:
         self.state = RuntimeState(thread_id="thread-current", cwd=str(workspace))
+        self.model_provider = "openai"
         self.working_directory = workspace
         self.is_busy = False
         self.has_active_command_execution = False
@@ -156,8 +157,17 @@ class FakeCodex:
     async def last_assistant_message(self, _thread_id: str) -> str:
         return "previous answer"
 
-    async def select_thread(self, thread_id: str, cwd: Path, *, force: bool = False) -> None:
+    async def select_thread(
+        self,
+        thread_id: str,
+        cwd: Path,
+        *,
+        force: bool = False,
+        model_provider: str | None = None,
+    ) -> None:
         self.select_calls.append((thread_id, cwd, force))
+        if model_provider is not None:
+            self.model_provider = model_provider
         self.state.thread_id = thread_id
         self.state.cwd = str(cwd)
         self.state.pending_turn = None
@@ -242,7 +252,15 @@ class NonIdealUserFlowTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
             target = workspace / "other-project"
-            codex_thread = CodexThread("thread-other", "Other project", None, target, None, "cli")
+            codex_thread = CodexThread(
+                "thread-other",
+                "Other project",
+                None,
+                target,
+                None,
+                "cli",
+                model_provider="ori_openrouter",
+            )
             controller, telegram, codex = self._controller(workspace)
             codex.threads = [codex_thread]
             with patch("telecodex.telegram.user_shell.ShellSession", FakeShellSession):
@@ -261,6 +279,7 @@ class NonIdealUserFlowTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertIsNone(controller.shell_session)
                 self.assertEqual(codex.select_calls, [("thread-other", target, False)])
+                self.assertEqual(codex.model_provider, "ori_openrouter")
                 await dispatch_user_update(controller,
                     message_event(5, 5, 101, 101, "private", "continue in selected chat")
                 )

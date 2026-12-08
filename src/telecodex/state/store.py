@@ -30,6 +30,7 @@ _GROUP_STATE_FIELDS = {
     "thread_id",
     "cwd",
     "selected_model",
+    "model_provider",
     "selected_effort",
     "selected_service_tier",
     "selected_memory_mode",
@@ -333,6 +334,7 @@ class RuntimeStateStore:
             permission_mode=raw_state.get("permission_mode"),
             memory_mode=raw_state.get("memory_mode"),
             managed_by_telecodex=raw_state.get("managed_by_telecodex", False),
+            model_provider=raw_state.get("model_provider", "openai"),
             token_usage=raw_state.get("token_usage"),
         )
 
@@ -345,6 +347,12 @@ class RuntimeStateStore:
             raise ValueError("Thread runtime state has an invalid memory_mode")
         if not isinstance(state.managed_by_telecodex, bool):
             raise ValueError("Thread runtime state has an invalid managed_by_telecodex")
+        if (
+            not isinstance(state.model_provider, str)
+            or not state.model_provider
+            or len(state.model_provider) > 128
+        ):
+            raise ValueError("Thread runtime state has an invalid model_provider")
         if state.token_usage is not None:
             if not isinstance(state.token_usage, dict) or any(
                 not isinstance(key, str)
@@ -358,6 +366,7 @@ class RuntimeStateStore:
                 "permission_mode": state.permission_mode,
                 "memory_mode": state.memory_mode,
                 "managed_by_telecodex": state.managed_by_telecodex,
+                "model_provider": state.model_provider,
                 "token_usage": state.token_usage,
             }
 
@@ -495,6 +504,13 @@ class RuntimeStateStore:
             managed = thread_state.get("managed_by_telecodex", False)
             if not isinstance(managed, bool):
                 raise ValueError("Runtime state has an invalid managed_by_telecodex")
+            model_provider = thread_state.get("model_provider", "openai")
+            if (
+                not isinstance(model_provider, str)
+                or not model_provider
+                or len(model_provider) > 128
+            ):
+                raise ValueError("Runtime state has an invalid thread model_provider")
             token_usage = thread_state.get("token_usage")
             if token_usage is not None and (
                 not isinstance(token_usage, dict)
@@ -510,6 +526,7 @@ class RuntimeStateStore:
                 "permission_mode": permission_mode,
                 "memory_mode": memory_mode,
                 "managed_by_telecodex": managed,
+                "model_provider": model_provider,
                 "token_usage": token_usage,
             }
         for context in (*normalized_users.values(), *normalized_groups.values()):
@@ -525,6 +542,7 @@ class RuntimeStateStore:
                         "permission_mode": None,
                         "memory_mode": None,
                         "managed_by_telecodex": False,
+                        "model_provider": "openai",
                         "token_usage": None,
                     }
         raw_media_groups = raw.get("pending_media_groups", {})

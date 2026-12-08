@@ -261,16 +261,23 @@
     "label": {
       "list_failure": "Не удалось получить список моделей Codex.",
       "empty": "Codex не вернул доступных моделей.",
-      "prompt": "Выбери модель Codex.\nСейчас: <strong>{current}</strong>",
+      "prompt": "Выбери модель.\nСейчас: <strong>{current}</strong>",
       "effort_prompt": "Модель: <strong>{model}</strong>\nВыбери глубину рассуждений. По умолчанию для модели: {default_effort}.",
       "selection_failed": "Не удалось применить модель.",
       "selection_saved": "Модель и глубина рассуждений сохранены",
       "expired": "Список моделей устарел. Напиши /model",
       "invalid_page": "Такой страницы нет",
-      "unknown": "Неизвестная модель"
+      "unknown": "Неизвестная модель",
+      "openrouter_slug_prompt": "Отправь slug модели в формате <code>провайдер/модель</code>.\nЗапросы через OpenRouter оплачиваются отдельно от ChatGPT.",
+      "openrouter_slug_text_only": "Отправь slug текстом, без файла или другого вложения.",
+      "openrouter_slug_invalid": "Неверный формат slug. Используй формат <code>провайдер/модель</code>.",
+      "openrouter_selection_failed": "Не удалось переключить диалог на эту модель OpenRouter.",
+      "openrouter_selection_saved": "Модель OpenRouter выбрана: <code>{model}</code>"
     },
     "buttons": {
       "reset": "Сбросить настройки модели",
+      "openrouter": "OpenRouter: ввести slug",
+      "cancel_input": "Отмена",
       "default_effort": "По умолчанию ({effort})",
       "back": "‹ К моделям",
       "effort_names": {
@@ -287,7 +294,9 @@
       "busy_notice": "\nЗадача уже выполняется; выбор применится к следующей.",
       "codex_default_effort": "настройка модели",
       "current_effort": " · {effort}",
-      "current_effort_default": " · по умолчанию ({effort})"
+      "current_effort_default": " · по умолчанию ({effort})",
+      "openrouter_current": "OpenRouter · {model}",
+      "provider_fork_notice": "Текущий диалог продолжится в отдельной ветке; исходная беседа не изменится."
     }
   },
   "directories": {

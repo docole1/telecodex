@@ -692,6 +692,87 @@ class ModelEffortSelectionTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class OpenRouterModelPickerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slug_input_is_consumed_and_can_be_cancelled_by_a_command(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=Path(temp_dir),
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=Path(temp_dir) / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            telegram = FakeTelegram()
+            codex = FakeCodex()
+            codex.models = [CodexModel("gpt-6-luna", "GPT-6-Luna", True, ("low",), "low")]
+            controller = TelegramUserController(config, telegram, object(), 101)  # type: ignore[arg-type]
+            controller.bind_codex(codex)  # type: ignore[arg-type]
+
+            await dispatch_user_update(controller, message_event(1, 1, 101, 101, "private", "/model"))
+            picker = controller.model_picker
+            assert picker is not None
+            openrouter_button = next(
+                button
+                for row in telegram.reply_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["callback_data"] == f"m:{picker.token}:o"
+            )
+            self.assertEqual(openrouter_button["text"], "OpenRouter: ввести slug")
+
+            await dispatch_user_update(
+                controller,
+                callback_event(2, "openrouter-model", 101, 101, picker.message_id or 0, openrouter_button["callback_data"]),
+            )
+            self.assertTrue(picker.awaiting_openrouter_model)
+            self.assertIn("провайдер/модель", telegram.edits[-1][2])
+
+            await dispatch_user_update(
+                controller,
+                message_event(3, 2, 101, 101, "private", "not-a-slug"),
+            )
+            self.assertEqual(codex.messages, [])
+            self.assertIn("Неверный формат slug", telegram.messages[-1][1])
+            self.assertTrue(picker.awaiting_openrouter_model)
+
+            await dispatch_user_update(
+                controller,
+                message_event(4, 3, 101, 101, "private", "/help"),
+            )
+            self.assertFalse(picker.awaiting_openrouter_model)
+            self.assertEqual(codex.messages, [])
+
+            await dispatch_user_update(controller, message_event(5, 4, 101, 101, "private", "/model"))
+            picker = controller.model_picker
+            assert picker is not None
+            openrouter_callback = next(
+                button["callback_data"]
+                for row in telegram.reply_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["callback_data"] == f"m:{picker.token}:o"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(6, "openrouter-model-again", 101, 101, picker.message_id or 0, openrouter_callback),
+            )
+            await dispatch_user_update(
+                controller,
+                message_event(7, 5, 101, 101, "private", "anthropic/claude-sonnet-4.6"),
+            )
+
+            self.assertEqual(
+                codex.provider_model_calls,
+                [("ori_openrouter", "anthropic/claude-sonnet-4.6", None)],
+            )
+            self.assertEqual(codex.messages, [])
+            self.assertIn("Модель OpenRouter выбрана", telegram.messages[-1][1])
+            self.assertFalse(picker.awaiting_openrouter_model)
+
+
 class PickerPaginationTests(unittest.TestCase):
     def test_two_column_pages_hold_ten_items_and_show_total(self) -> None:
         buttons = [

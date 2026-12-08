@@ -27,6 +27,7 @@ class ModelPicker:
     current_effort: str | None = None
     message_id: int | None = None
     effort_model_index: int | None = None
+    awaiting_openrouter_model: bool = False
 
 
 @dataclass

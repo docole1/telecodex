@@ -37,6 +37,7 @@ class RuntimeState:
     pending_turn: PendingTurnState | None = None
     output_mode: str = "detailed"
     quiet_progress: bool = False
+    model_provider: str = "openai"
 
 
 @dataclass
@@ -46,6 +47,7 @@ class ThreadRuntimeState:
     permission_mode: str | None = None
     memory_mode: str | None = None
     managed_by_telecodex: bool = False
+    model_provider: str = "openai"
     token_usage: dict[str, int | None] | None = None
 
 

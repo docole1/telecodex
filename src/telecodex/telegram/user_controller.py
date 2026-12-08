@@ -299,6 +299,7 @@ class TelegramUserController(McpTelegramMixin):
             selected_output_mode=self._selected_output_mode,
             group_all_messages_to_codex=self._group_all_messages_to_codex,
             set_group_all_messages_to_codex=self._set_group_all_messages_to_codex,
+            openrouter_enabled=self.config.codex_openrouter_enabled,
         )
         self.new_chat_defaults_ui = TelegramNewChatDefaultsController(
             telegram=self.telegram,
@@ -1266,6 +1267,8 @@ class TelegramUserController(McpTelegramMixin):
     async def _prepare_message(self, incoming: TelegramMessageContext) -> TelegramMessageContext | None:
         """Run stateful gates before Aiogram selects a command or message handler."""
         parsed = None if incoming.attachments else parse_command(incoming.text)
+        if await self.settings_ui._consume_openrouter_model_input(incoming):
+            return None
         command_name = parsed[0] if parsed else "message"
         logger.info(
             "Telegram message routed to Codex context",
@@ -3211,13 +3214,22 @@ class TelegramUserController(McpTelegramMixin):
                 picker_message_id=picker.message_id,
                 picker_token=picker.token,
                 picker_index=index,
+                model_provider=thread.model_provider,
             )
             return
         try:
             if fork_copy:
-                await self._codex().fork_thread_by_id(thread.thread_id, thread.cwd)
+                await self._codex().fork_thread_by_id(
+                    thread.thread_id,
+                    thread.cwd,
+                    model_provider=thread.model_provider,
+                )
             else:
-                await self._codex().select_thread(thread.thread_id, thread.cwd)
+                await self._codex().select_thread(
+                    thread.thread_id,
+                    thread.cwd,
+                    model_provider=thread.model_provider,
+                )
         except ActiveThreadWriterError:
             logger.info(
                 "Selected Codex chat is still active in another session",
@@ -3871,6 +3883,7 @@ class TelegramUserController(McpTelegramMixin):
         picker_token: str | None = None,
         picker_index: int | None = None,
         new_chat_defaults: NewChatDefaults | None = None,
+        model_provider: str | None = None,
     ) -> None:
         token = secrets.token_urlsafe(5)
         if action == "new":
@@ -3913,6 +3926,7 @@ class TelegramUserController(McpTelegramMixin):
             picker_index=picker_index,
             source_thread_id=self._codex().state.thread_id,
             new_chat_defaults=new_chat_defaults,
+            model_provider=model_provider,
         )
 
     async def _handle_thread_switch_callback(
@@ -3972,7 +3986,12 @@ class TelegramUserController(McpTelegramMixin):
                 if pending.thread_id is None:
                     raise RuntimeError("A chat switch is missing its target thread")
                 target_path = pending.path or codex.working_directory
-                await codex.select_thread(pending.thread_id, target_path, force=True)
+                await codex.select_thread(
+                    pending.thread_id,
+                    target_path,
+                    force=True,
+                    model_provider=pending.model_provider,
+                )
         except ActiveThreadWriterError:
             if (
                 pending.action == "select"

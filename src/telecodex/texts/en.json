@@ -261,16 +261,23 @@
     "label": {
       "list_failure": "Could not get the list of Codex models.",
       "empty": "Codex returned no available models.",
-      "prompt": "Choose a Codex model.\nCurrent: <strong>{current}</strong>",
+      "prompt": "Choose a model.\nCurrent: <strong>{current}</strong>",
       "effort_prompt": "Model: <strong>{model}</strong>\nChoose the reasoning effort. Model default: {default_effort}.",
       "selection_failed": "Could not apply the model.",
       "selection_saved": "Model and reasoning effort saved",
       "expired": "Model list is out of date. Send /model",
       "invalid_page": "No such page",
-      "unknown": "Unknown model"
+      "unknown": "Unknown model",
+      "openrouter_slug_prompt": "Send a model slug in the format <code>provider/model</code>.\nOpenRouter requests are billed separately from ChatGPT.",
+      "openrouter_slug_text_only": "Send the slug as text, without a file or other attachment.",
+      "openrouter_slug_invalid": "Invalid slug format. Use <code>provider/model</code>.",
+      "openrouter_selection_failed": "Could not switch this chat to that OpenRouter model.",
+      "openrouter_selection_saved": "OpenRouter model selected: <code>{model}</code>"
     },
     "buttons": {
       "reset": "Reset model settings",
+      "openrouter": "OpenRouter: enter slug",
+      "cancel_input": "Cancel",
       "default_effort": "Default ({effort})",
       "back": "‹ Back to models",
       "effort_names": {
@@ -287,7 +294,9 @@
       "busy_notice": "\nThe task is already running; the selection will apply to the next one.",
       "codex_default_effort": "model setting",
       "current_effort": " · {effort}",
-      "current_effort_default": " · default ({effort})"
+      "current_effort_default": " · default ({effort})",
+      "openrouter_current": "OpenRouter · {model}",
+      "provider_fork_notice": "This chat will continue in a separate thread; the original conversation stays unchanged."
     }
   },
   "directories": {

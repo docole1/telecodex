@@ -40,6 +40,9 @@ class SQLiteStateMigrationTests(unittest.TestCase):
             ):
                 connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
         connection.execute("ALTER TABLE threads DROP COLUMN memory_mode")
+        connection.execute("ALTER TABLE threads DROP COLUMN model_provider")
+        for table in ("user_contexts", "group_contexts"):
+            connection.execute(f"ALTER TABLE {table} DROP COLUMN model_provider")
         connection.execute("PRAGMA user_version = 3")
 
     def test_schema_v3_migrates_new_context_preferences_and_thread_memory_mode(self) -> None:
@@ -73,10 +76,12 @@ class SQLiteStateMigrationTests(unittest.TestCase):
 
             migrated = RuntimeStateStore(database_path)
             self.assertEqual(migrated.for_user(101).load().selected_model, "gpt-6-luna")
+            self.assertEqual(migrated.for_user(101).load().model_provider, "openai")
             self.assertEqual(migrated.for_user(101).load().pending_turn.turn_id, "v3-turn")
             self.assertIsNone(migrated.for_user(101).load().selected_service_tier)
             self.assertIsNone(migrated.for_user(101).load().pending_skill_name)
             self.assertIsNone(migrated.for_user(101).load_thread("v3-thread").memory_mode)
+            self.assertEqual(migrated.for_user(101).load_thread("v3-thread").model_provider, "openai")
 
             migrated.for_user(101).save(
                 RuntimeState(
@@ -86,10 +91,12 @@ class SQLiteStateMigrationTests(unittest.TestCase):
                     selected_memory_mode="enabled",
                     pending_skill_name="reviewer",
                     pending_skill_path="/root/.codex/skills/reviewer/SKILL.md",
+                    model_provider="ori_openrouter",
                 )
             )
             thread_state = migrated.for_user(101).load_thread("v3-thread")
             thread_state.memory_mode = "disabled"
+            thread_state.model_provider = "ori_openrouter"
             migrated.for_user(101).save_thread("v3-thread", thread_state)
 
             reopened = RuntimeStateStore(database_path)
@@ -98,13 +105,18 @@ class SQLiteStateMigrationTests(unittest.TestCase):
             self.assertEqual(user.selected_memory_mode, "enabled")
             self.assertEqual(user.pending_skill_name, "reviewer")
             self.assertEqual(user.pending_skill_path, "/root/.codex/skills/reviewer/SKILL.md")
+            self.assertEqual(user.model_provider, "ori_openrouter")
             self.assertEqual(reopened.for_user(101).load_thread("v3-thread").memory_mode, "disabled")
+            self.assertEqual(
+                reopened.for_user(101).load_thread("v3-thread").model_provider,
+                "ori_openrouter",
+            )
             self.assertEqual(reopened.group_trigger_words(-100990), ("codex",))
             self.assertFalse(reopened.group_all_messages_to_codex(-100990))
             self.assertFalse(reopened.for_user(101).load().quiet_progress)
             self.assertFalse(reopened.for_group(-100990).load().quiet_progress)
             with sqlite3.connect(database_path) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
                 self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
             user = reopened.for_user(101).load()
@@ -130,6 +142,9 @@ class SQLiteStateMigrationTests(unittest.TestCase):
                 connection.execute("DROP TABLE service_metadata")
                 connection.execute("DROP TABLE operator_defaults")
                 connection.execute("ALTER TABLE group_contexts DROP COLUMN all_messages_to_codex")
+                connection.execute("ALTER TABLE user_contexts DROP COLUMN model_provider")
+                connection.execute("ALTER TABLE group_contexts DROP COLUMN model_provider")
+                connection.execute("ALTER TABLE threads DROP COLUMN model_provider")
                 connection.execute("ALTER TABLE user_contexts DROP COLUMN quiet_progress")
                 connection.execute("ALTER TABLE group_contexts DROP COLUMN quiet_progress")
                 connection.execute("PRAGMA user_version = 4")
@@ -142,7 +157,7 @@ class SQLiteStateMigrationTests(unittest.TestCase):
             reopened = RuntimeStateStore(database_path)
             self.assertTrue(reopened.group_all_messages_to_codex(-100991))
             with sqlite3.connect(database_path) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
 
     def test_group_message_mode_survives_detach_and_reattach(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

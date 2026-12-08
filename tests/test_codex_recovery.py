@@ -256,7 +256,10 @@ class MissingThreadRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(session.state.thread_id, "thread-current")
             self.assertEqual(session.state.cwd, str(workspace))
-            self.assertEqual([method for method, _params in app_server.requests], ["thread/resume"])
+            self.assertEqual(
+                [method for method, _params in app_server.requests],
+                ["thread/read", "thread/resume"],
+            )
 
     async def test_fork_by_id_does_not_resume_locked_source_thread(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -305,6 +308,253 @@ class MissingThreadRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.load().thread_id, "thread-copy")
             self.assertEqual(store.load().cwd, str(project))
 
+    async def test_openrouter_model_switch_forks_and_keeps_source_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=workspace,
+                codex_bin="codex",
+                codex_model="gpt-6-luna",
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=workspace / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            store = RuntimeStateStore(config.database_file).for_user(101)
+            store.save(RuntimeState("thread-openai", cwd=str(workspace)))
+            store.save_thread("thread-openai", ThreadRuntimeState(model_provider="openai"))
+            app_server = FakeAppServer(missing_thread=False)
+            app_server.responses["thread/fork"] = {
+                "thread": {
+                    "id": "thread-openrouter",
+                    "cwd": str(workspace),
+                    "modelProvider": "ori_openrouter",
+                }
+            }
+
+            async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                return {}
+
+            with patch("telecodex.codex.session.CodexAppServer", return_value=app_server):
+                session = CodexSession(
+                    config,
+                    store,
+                    lambda _text: asyncio.sleep(0),
+                    lambda _item: asyncio.sleep(0),
+                    lambda _item: asyncio.sleep(0),
+                    no_prompt,
+                )
+                await session.select_model_for_provider(
+                    "ori_openrouter",
+                    "anthropic/claude-sonnet-4.6",
+                    None,
+                )
+
+            self.assertEqual(session.state.thread_id, "thread-openrouter")
+            self.assertEqual(session.model_provider, "ori_openrouter")
+            self.assertEqual(store.load_thread("thread-openai").model_provider, "openai")
+            self.assertEqual(store.load_thread("thread-openrouter").model_provider, "ori_openrouter")
+            self.assertEqual(store.load().selected_model, "anthropic/claude-sonnet-4.6")
+            settings = next(
+                params for method, params in app_server.requests if method == "thread/settings/update"
+            )
+            self.assertEqual(settings["threadId"], "thread-openrouter")
+            self.assertEqual(settings["model"], "anthropic/claude-sonnet-4.6")
+
+    async def test_resume_discovers_provider_for_pre_migration_thread(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=workspace,
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=workspace / "state.sqlite3",
+            )
+            store = RuntimeStateStore(config.database_file).for_user(101)
+            store.save(RuntimeState("legacy-openrouter-thread", cwd=str(workspace)))
+            store.save_thread("legacy-openrouter-thread", ThreadRuntimeState(model_provider="openai"))
+            app_server = FakeAppServer(missing_thread=False)
+            app_server.responses["thread/read"] = {
+                "thread": {
+                    "id": "legacy-openrouter-thread",
+                    "cwd": str(workspace),
+                    "modelProvider": "ori_openrouter",
+                }
+            }
+
+            async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                return {}
+
+            with patch("telecodex.codex.session.CodexAppServer", return_value=app_server):
+                session = CodexSession(
+                    config,
+                    store,
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    no_prompt,
+                )
+                await session._ensure_thread(create_if_missing=False)
+
+            self.assertEqual(session.model_provider, "ori_openrouter")
+            self.assertEqual(store.load_thread("legacy-openrouter-thread").model_provider, "ori_openrouter")
+            self.assertIn("thread/resume", [method for method, _params in app_server.requests])
+
+    async def test_thread_list_requests_all_model_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=workspace,
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=workspace / "state.sqlite3",
+            )
+            store = RuntimeStateStore(config.database_file).for_user(101)
+            app_server = FakeAppServer()
+            app_server.responses["thread/list"] = {
+                "data": [{
+                    "id": "openrouter-thread",
+                    "cwd": str(workspace),
+                    "modelProvider": "ori_openrouter",
+                    "source": "appServer",
+                }],
+                "nextCursor": None,
+            }
+
+            async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                return {}
+
+            with patch("telecodex.codex.session.CodexAppServer", return_value=app_server):
+                session = CodexSession(
+                    config,
+                    store,
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    no_prompt,
+                )
+                threads = await session.list_threads()
+
+            self.assertEqual(threads[0].model_provider, "ori_openrouter")
+            params = next(params for method, params in app_server.requests if method == "thread/list")
+            self.assertEqual(params["modelProviders"], [])
+
+    async def test_failed_provider_fork_restores_original_thread_without_resuming_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=workspace,
+                codex_bin="codex",
+                codex_model="gpt-6-luna",
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=workspace / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            store = RuntimeStateStore(config.database_file).for_user(101)
+            store.save(RuntimeState("thread-openai", cwd=str(workspace)))
+            store.save_thread("thread-openai", ThreadRuntimeState(model_provider="openai"))
+            app_server = FakeAppServer(missing_thread=False)
+            app_server.response_errors["thread/fork"] = RpcError(
+                -32603,
+                "failed to prepare paginated fork",
+            )
+
+            async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                return {}
+
+            with patch("telecodex.codex.session.CodexAppServer", return_value=app_server):
+                session = CodexSession(
+                    config,
+                    store,
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    no_prompt,
+                )
+                with self.assertRaisesRegex(RpcError, "paginated fork"):
+                    await session.select_model_for_provider(
+                        "ori_openrouter",
+                        "openai/gpt-6-luna",
+                        None,
+                    )
+
+            self.assertEqual(session.state.thread_id, "thread-openai")
+            self.assertEqual(session.model_provider, "openai")
+            self.assertEqual(store.load_thread("thread-openai").model_provider, "openai")
+            self.assertNotIn("thread/resume", [method for method, _params in app_server.requests])
+
+    async def test_provider_selection_before_first_message_survives_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=workspace,
+                codex_bin="codex",
+                codex_model="gpt-6-luna",
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=workspace / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            store = RuntimeStateStore(config.database_file).for_user(101)
+
+            async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                return {}
+
+            first_server = FakeAppServer()
+            with patch("telecodex.codex.session.CodexAppServer", return_value=first_server):
+                first = CodexSession(
+                    config,
+                    store,
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    no_prompt,
+                )
+                await first.select_model_for_provider(
+                    "ori_openrouter",
+                    "deepseek/deepseek-v4.1-flash-1017",
+                    None,
+                )
+                await first.close()
+
+            self.assertIsNone(store.load().thread_id)
+            self.assertEqual(store.load().model_provider, "ori_openrouter")
+            self.assertEqual(store.load().selected_model, "deepseek/deepseek-v4.1-flash-1017")
+
+            second_server = FakeAppServer()
+            with patch("telecodex.codex.session.CodexAppServer", return_value=second_server):
+                second = CodexSession(
+                    config,
+                    store,
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    lambda *_args: asyncio.sleep(0),
+                    no_prompt,
+                )
+                await second._ensure_app_server()
+                self.assertEqual(second.model_provider, "ori_openrouter")
+                await second.close()
+
     async def test_missing_codex_rollout_is_replaced_with_a_new_thread(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)
@@ -339,6 +589,7 @@ class MissingThreadRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [method for method, _params in app_server.requests],
                 [
+                    "thread/read",
                     "thread/resume",
                     "thread/start",
                     "thread/backgroundTerminals/list",

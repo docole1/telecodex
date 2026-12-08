@@ -205,6 +205,7 @@ def _runtime_state_from_data(raw_state: dict[str, Any], default_output_mode: str
         pending_turn=_pending_turn_from_data(raw_state.get("pending_turn")),
         output_mode=raw_state.get("output_mode", default_output_mode),
         quiet_progress=raw_state.get("quiet_progress", False),
+        model_provider=raw_state.get("model_provider", "openai"),
     )
 
 
@@ -240,6 +241,12 @@ def _runtime_state_to_data(state: RuntimeState) -> dict[str, Any]:
         raise ValueError("Runtime state has an invalid output_mode")
     if not isinstance(state.quiet_progress, bool):
         raise ValueError("Runtime state has an invalid quiet_progress setting")
+    if (
+        not isinstance(state.model_provider, str)
+        or not state.model_provider
+        or len(state.model_provider) > 128
+    ):
+        raise ValueError("Runtime state has an invalid model_provider")
     if state.quiet_progress and state.output_mode != "answers":
         raise ValueError("Quiet progress notifications require answers output mode")
     return {
@@ -256,6 +263,7 @@ def _runtime_state_to_data(state: RuntimeState) -> dict[str, Any]:
         "pending_turn": _pending_turn_to_data(state.pending_turn),
         "output_mode": state.output_mode,
         "quiet_progress": state.quiet_progress,
+        "model_provider": state.model_provider,
     }
 
 

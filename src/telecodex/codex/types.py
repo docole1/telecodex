@@ -103,6 +103,7 @@ class CodexThread:
     cwd: Path
     updated_at: int | float | None
     source: str | None
+    model_provider: str = "openai"
 
     @property
     def label(self) -> str:

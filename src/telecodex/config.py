@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -44,6 +46,9 @@ class AppConfig:
     transcription_compute_type: str = "int8"
     max_audio_duration_seconds: int = 300
     mcp_env_vars: tuple[str, ...] = ()
+    codex_openrouter_enabled: bool = False
+    ori_bin: str | None = None
+    openrouter_base_url: str | None = None
 
 
 def state_paths_from_env() -> tuple[Path, Path]:
@@ -109,6 +114,18 @@ def load_config() -> AppConfig:
     database_file, migration_state_file = state_paths_from_env()
 
     model = os.environ.get("CODEX_MODEL", "").strip() or None
+    openrouter_enabled_value = os.environ.get("CODEX_OPENROUTER_ENABLED", "false").strip().lower()
+    if openrouter_enabled_value not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ValueError("CODEX_OPENROUTER_ENABLED must be true or false")
+    codex_openrouter_enabled = openrouter_enabled_value in {"true", "1", "yes"}
+    ori_bin = shutil.which("ori")
+    if codex_openrouter_enabled and not ori_bin:
+        raise ValueError("CODEX_OPENROUTER_ENABLED requires the Ori CLI on PATH")
+    openrouter_base_url = (
+        _openrouter_base_url_from_ori(ori_bin)
+        if codex_openrouter_enabled and ori_bin
+        else None
+    )
     mcp_env_vars = _parse_mcp_env_vars(os.environ.get("TELECODEX_MCP_ENV_VARS", ""))
     telegram_proxy = _proxy_settings_from_env("TELEGRAM_PROXY")
     transcription_model = os.environ.get("TELECODEX_TRANSCRIPTION_MODEL", "small").strip()
@@ -154,7 +171,58 @@ def load_config() -> AppConfig:
         transcription_compute_type=transcription_compute_type,
         max_audio_duration_seconds=max_audio_duration_seconds,
         mcp_env_vars=mcp_env_vars,
+        codex_openrouter_enabled=codex_openrouter_enabled,
+        ori_bin=ori_bin,
+        openrouter_base_url=openrouter_base_url,
     )
+
+
+def _openrouter_base_url_from_ori(ori_bin: str) -> str:
+    try:
+        result = subprocess.run(
+            [ori_bin, "auth", "--json"],
+            check=False,
+            capture_output=True,
+            env=_ori_auth_environment(),
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Could not read the OpenRouter endpoint from Ori") from exc
+    if result.returncode != 0:
+        raise ValueError("Ori is not authenticated with OpenRouter; run `ori login`")
+    try:
+        data = json.loads(result.stdout).get("data", {})
+    except (json.JSONDecodeError, AttributeError) as exc:
+        raise ValueError("Ori returned invalid OpenRouter account settings") from exc
+    if not isinstance(data, dict) or data.get("authenticated") is not True:
+        raise ValueError("Ori is not authenticated with OpenRouter; run `ori login`")
+    endpoint = data.get("endpoint")
+    if not isinstance(endpoint, str):
+        raise ValueError("Ori returned an invalid OpenRouter API endpoint")
+    parsed_endpoint = urlsplit(endpoint)
+    if (
+        parsed_endpoint.scheme != "https"
+        or not parsed_endpoint.hostname
+        or parsed_endpoint.username is not None
+        or parsed_endpoint.password is not None
+        or parsed_endpoint.query
+        or parsed_endpoint.fragment
+    ):
+        raise ValueError("Ori returned an invalid OpenRouter API endpoint")
+    return endpoint.rstrip("/")
+
+
+def _ori_auth_environment() -> dict[str, str]:
+    environment = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", str(Path.home())),
+    }
+    for name in ("XDG_CONFIG_HOME", "CODEX_HOME", "ORI_CREDENTIAL_STORAGE"):
+        value = os.environ.get(name)
+        if value:
+            environment[name] = value
+    return environment
 
 
 def _parse_mcp_env_vars(raw: str) -> tuple[str, ...]:
