@@ -19,7 +19,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InputRichMessage, ReplyParameters
 
-from telecodex.codex.app_server import CodexAuthenticationError
+from telecodex.codex.app_server import CodexAuthenticationError, OPENAI_PROVIDER_ID
 from telecodex.codex.permissions import PERMISSION_MODES
 from telecodex.codex.command_prompts import RECAP_PROMPT, init_prompt
 from telecodex.codex.rpc import RpcError
@@ -2611,7 +2611,15 @@ class TelegramUserController(McpTelegramMixin):
         retry_if_busy_for_thread: str | None = None,
     ) -> bool:
         try:
-            await self._codex().fork_thread()
+            codex = self._codex()
+            source_thread_id = codex.state.thread_id
+            if not source_thread_id:
+                raise RuntimeError("There is no active Codex chat to fork")
+            await self._fork_thread_with_new_chat_defaults(
+                source_thread_id,
+                codex.working_directory,
+                self.user_id,
+            )
         except Exception as exc:
             if (
                 retry_if_busy_for_thread is not None
@@ -2633,6 +2641,26 @@ class TelegramUserController(McpTelegramMixin):
         key = "thread_commands.label.forked_shell_closed" if shell_was_open else "thread_commands.label.forked"
         await self.telegram.send_message(chat_id, self._text(key))
         return True
+
+    async def _fork_thread_with_new_chat_defaults(
+        self,
+        source_thread_id: str,
+        cwd: Path,
+        user_id: int,
+    ) -> None:
+        defaults = (
+            self._load_new_chat_defaults(user_id)
+            if not self.is_group
+            else NewChatDefaults()
+        )
+        await self._codex().fork_thread_by_id(
+            source_thread_id,
+            cwd,
+            model_provider=OPENAI_PROVIDER_ID,
+            model=defaults.selected_model,
+            effort=defaults.selected_effort,
+            update_model=True,
+        )
 
     async def _compact_chat(self, chat_id: int) -> None:
         codex = self._codex()
@@ -3219,10 +3247,10 @@ class TelegramUserController(McpTelegramMixin):
             return
         try:
             if fork_copy:
-                await self._codex().fork_thread_by_id(
+                await self._fork_thread_with_new_chat_defaults(
                     thread.thread_id,
                     thread.cwd,
-                    model_provider=thread.model_provider,
+                    incoming.user_id,
                 )
             else:
                 await self._codex().select_thread(

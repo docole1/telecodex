@@ -18,6 +18,7 @@ from telecodex.codex.app_server import (
 )
 from telecodex.codex.mcp import McpServer
 from telecodex.codex.mcp_session import CodexMcpSession
+from telecodex.codex.model_catalog import openrouter_catalog_model, openrouter_model_catalog_path
 from telecodex.codex.settings import CodexSettings
 from telecodex.codex.turn_history import CodexTurnHistory
 from telecodex.codex.permissions import (
@@ -137,6 +138,7 @@ class CodexSession:
         self._manual_compaction_item_completed = False
         self._manual_compaction_started_at: float | None = None
         self._manual_compaction_requested = False
+        self._openrouter_catalog_models: set[str] = set()
         self._manual_compaction_barrier_future: asyncio.Future[None] | None = None
         self._manual_compaction_task: asyncio.Task[None] | None = None
         self._background_terminal_api_supported: bool | None = None
@@ -957,6 +959,12 @@ class CodexSession:
         await self.refresh_thread_provider()
         return await self.settings_manager.list_models()
 
+    def openrouter_model_info(self, model_slug: str) -> CodexModel | None:
+        if self.model_provider != OPENROUTER_PROVIDER_ID:
+            return None
+        catalog_path = getattr(self.app_server, "model_catalog_json_path", None)
+        return openrouter_catalog_model(catalog_path, model_slug)
+
     async def refresh_thread_provider(self) -> None:
         thread_id = self.state.thread_id
         if not thread_id:
@@ -977,21 +985,33 @@ class CodexSession:
         thread = detail.get("thread")
         provider_id = thread.get("modelProvider") if isinstance(thread, dict) else None
         if not isinstance(provider_id, str) or not provider_id:
+            await self._configure_openrouter_model_catalog(
+                self.model_provider,
+                self.settings_manager.thread_model,
+                self.state.selected_model,
+            )
             return
         if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
             raise RuntimeError(f"This Codex chat uses an unsupported provider: {provider_id}")
-        if provider_id == self.model_provider:
-            return
-        await self.app_server.stop()
-        self.app_server.provider_id = provider_id
-        self._loaded_thread_id = None
-        await self.app_server.start()
-        detail = await self.app_server.request(
-            "thread/read",
-            {"threadId": thread_id},
-            timeout_seconds=30,
+        provider_changed = provider_id != self.model_provider
+        if provider_changed:
+            await self.app_server.stop()
+            self.app_server.provider_id = provider_id
+            self._loaded_thread_id = None
+        catalog_changed = await self._configure_openrouter_model_catalog(
+            provider_id,
+            self.settings_manager.thread_model,
+            self.state.selected_model,
         )
-        self._capture_thread_settings(detail)
+        if not self.app_server.is_running:
+            await self.app_server.start()
+        if provider_changed or catalog_changed:
+            detail = await self.app_server.request(
+                "thread/read",
+                {"threadId": thread_id},
+                timeout_seconds=30,
+            )
+            self._capture_thread_settings(detail)
 
     async def current_model_settings(self, models: list[CodexModel]) -> tuple[str | None, str | None]:
         return await self.settings_manager.current_model_settings(models)
@@ -1084,6 +1104,12 @@ class CodexSession:
             await self._set_model_provider(provider_id)
         self.state.model_provider = provider_id
         try:
+            await self._configure_openrouter_model_catalog(
+                provider_id,
+                self.settings_manager.thread_model,
+                self.state.selected_model,
+                model,
+            )
             await self.settings_manager.select_model(model, effort)
         except Exception:
             self.state.model_provider = previous_context_provider
@@ -1932,14 +1958,37 @@ class CodexSession:
             self.app_server.provider_id = target_provider
             self._loaded_thread_id = None
             self._clear_turn_messages()
+            await self._configure_openrouter_model_catalog(
+                target_provider,
+                self.settings_manager.thread_model,
+                self.state.selected_model,
+                model,
+            )
             await self.app_server.start()
 
-            if target_provider != previous_provider:
-                await self.app_server.request(
+            if target_provider != previous_provider or target_provider == OPENROUTER_PROVIDER_ID:
+                source_detail = await self.app_server.request(
                     "thread/read",
                     {"threadId": source_thread_id},
                     timeout_seconds=30,
                 )
+                self._capture_thread_settings(source_detail)
+                if target_provider == OPENROUTER_PROVIDER_ID:
+                    catalog_changed = await self._configure_openrouter_model_catalog(
+                        target_provider,
+                        self.settings_manager.thread_model,
+                        self.state.selected_model,
+                        model,
+                    )
+                    if catalog_changed:
+                        if not self.app_server.is_running:
+                            await self.app_server.start()
+                        source_detail = await self.app_server.request(
+                            "thread/read",
+                            {"threadId": source_thread_id},
+                            timeout_seconds=30,
+                        )
+                        self._capture_thread_settings(source_detail)
             if not goal_state_known:
                 try:
                     source_goal = await self._read_goal(source_thread_id)
@@ -2041,7 +2090,13 @@ class CodexSession:
                 memory_mode=source_state.memory_mode,
                 managed_by_telecodex=source_state.managed_by_telecodex,
                 model_provider=target_provider,
-                token_usage=(dict(source_state.token_usage) if source_state.token_usage else None),
+                token_usage=(
+                    dict(source_state.token_usage)
+                    if source_state.token_usage
+                    and source_state.model_provider == target_provider
+                    and not update_model
+                    else None
+                ),
             ),
         )
         self.state_store.save(self.state)
@@ -3050,6 +3105,13 @@ class CodexSession:
         self.settings_manager.reset_thread_settings()
         self.state.thread_id = None
         self.state.model_provider = OPENAI_PROVIDER_ID
+        self.state.selected_model = None
+        self.state.selected_effort = None
+        self.state.selected_service_tier = None
+        self._openrouter_catalog_models.clear()
+        if hasattr(self.app_server, "model_catalog_json_path"):
+            self.app_server.model_catalog_json_path = None
+            self.app_server.model_catalog_model_slugs = ()
         if new_chat_defaults is not None:
             self.state.selected_model = new_chat_defaults.selected_model
             self.state.selected_effort = new_chat_defaults.selected_effort
@@ -3448,6 +3510,11 @@ class CodexSession:
                 await self.app_server.stop()
                 self.app_server.provider_id = provider_id
                 self._loaded_thread_id = None
+            await self._configure_openrouter_model_catalog(
+                provider_id,
+                self.settings_manager.thread_model,
+                self.state.selected_model,
+            )
             if not self.app_server.is_running:
                 await self.app_server.start()
                 self._loaded_thread_id = None
@@ -3476,14 +3543,33 @@ class CodexSession:
                 if thread_detail is not None:
                     self._capture_thread_settings(thread_detail)
                     thread_summary = thread_detail.get("thread")
-                    provider_id = (
+                    thread_provider = (
                         thread_summary.get("modelProvider")
                         if isinstance(thread_summary, dict)
                         else None
                     )
-                    if isinstance(provider_id, str) and provider_id:
-                        if provider_id not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
-                            raise RuntimeError(f"This Codex chat uses an unsupported provider: {provider_id}")
+                    if isinstance(thread_provider, str) and thread_provider:
+                        if thread_provider not in {OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID}:
+                            raise RuntimeError(f"This Codex chat uses an unsupported provider: {thread_provider}")
+                        provider_id = thread_provider
+                        if provider_id != self.model_provider:
+                            await self.app_server.stop()
+                            self.app_server.provider_id = provider_id
+                            self._loaded_thread_id = None
+                        catalog_changed = await self._configure_openrouter_model_catalog(
+                            provider_id,
+                            self.settings_manager.thread_model,
+                            self.state.selected_model,
+                        )
+                        if not self.app_server.is_running:
+                            await self.app_server.start()
+                        if catalog_changed:
+                            thread_detail = await self.app_server.request(
+                                "thread/read",
+                                {"threadId": thread_id},
+                                timeout_seconds=30,
+                            )
+                            self._capture_thread_settings(thread_detail)
                         thread_state = self.state_store.load_thread(thread_id)
                         if thread_state.model_provider != provider_id:
                             thread_state.model_provider = provider_id
@@ -3491,10 +3577,6 @@ class CodexSession:
                         if self.state.model_provider != provider_id:
                             self.state.model_provider = provider_id
                             self.state_store.save(self.state)
-                        if provider_id != self.model_provider:
-                            await self.app_server.stop()
-                            self.app_server.provider_id = provider_id
-                            await self.app_server.start()
                 try:
                     result = await self._resume_thread(thread_id)
                     self._capture_thread_settings(result)
@@ -3658,11 +3740,81 @@ class CodexSession:
                 await self.app_server.stop()
                 self.app_server.provider_id = provider_id
                 self._loaded_thread_id = None
+            await self._configure_openrouter_model_catalog(
+                provider_id,
+                self.settings_manager.thread_model,
+                self.state.selected_model,
+            )
             if not self.app_server.is_running:
                 await self.app_server.start()
                 self._loaded_thread_id = None
                 self._goal = None
                 self._goal_thread_id = None
+
+    async def _configure_openrouter_model_catalog(
+        self,
+        provider_id: str,
+        *model_slugs: str | None,
+    ) -> bool:
+        """Load known metadata for custom OpenRouter slugs in this app-server only."""
+        if not hasattr(self.app_server, "model_catalog_json_path"):
+            return False
+
+        if provider_id != OPENROUTER_PROVIDER_ID:
+            target_models: tuple[str, ...] = ()
+            target_path: Path | None = None
+        else:
+            target_models = tuple(
+                sorted(
+                    self._openrouter_catalog_models
+                    | {
+                        slug.strip()
+                        for slug in model_slugs
+                        if isinstance(slug, str) and slug.strip()
+                    }
+                )
+            )
+            target_path = None
+            if target_models:
+                try:
+                    target_path = await openrouter_model_catalog_path(
+                        codex_bin=self.config.codex_bin,
+                        base_url=(
+                            self.config.openrouter_base_url or "https://openrouter.ai/api/v1"
+                        ),
+                        model_slug=target_models[0],
+                        additional_model_slugs=target_models[1:],
+                        cache_dir=self.config.database_file.parent / "model_catalogs",
+                    )
+                except Exception as exc:
+                    log_exception(
+                        logger,
+                        "Could not load Codex metadata for the selected OpenRouter model",
+                        exc,
+                        event="codex.openrouter.model_catalog_failed",
+                        model_count=len(target_models),
+                        level=logging.WARNING,
+                    )
+                    return False
+                if target_path is None:
+                    target_models = ()
+
+        current_path = getattr(self.app_server, "model_catalog_json_path", None)
+        current_models = tuple(getattr(self.app_server, "model_catalog_model_slugs", ()))
+        if current_path == target_path and current_models == target_models:
+            self._openrouter_catalog_models = set(target_models)
+            return False
+
+        was_running = self.app_server.is_running
+        if was_running:
+            await self.app_server.stop()
+        self.app_server.model_catalog_json_path = target_path
+        self.app_server.model_catalog_model_slugs = target_models
+        self._openrouter_catalog_models = set(target_models)
+        self._loaded_thread_id = None
+        if was_running:
+            await self.app_server.start()
+        return True
 
     def _thread_model_provider(self, thread_id: str | None = None) -> str:
         selected_thread_id = thread_id or self.state.thread_id
@@ -3681,6 +3833,11 @@ class CodexSession:
             return
         await self.app_server.stop()
         self.app_server.provider_id = provider_id
+        if provider_id == OPENAI_PROVIDER_ID:
+            self._openrouter_catalog_models.clear()
+            if hasattr(self.app_server, "model_catalog_json_path"):
+                self.app_server.model_catalog_json_path = None
+                self.app_server.model_catalog_model_slugs = ()
         self._loaded_thread_id = None
         self._goal = None
         self._goal_thread_id = None

@@ -277,8 +277,8 @@
     "buttons": {
       "reset": "Сбросить настройки модели",
       "openrouter": "OpenRouter: ввести slug",
-      "cancel_input": "Отмена",
       "default_effort": "По умолчанию ({effort})",
+      "effort_default": "По умолчанию у провайдера",
       "back": "‹ К моделям",
       "effort_names": {
         "none": "Без рассуждений (none)",
@@ -293,6 +293,7 @@
     "values": {
       "busy_notice": "\nЗадача уже выполняется; выбор применится к следующей.",
       "codex_default_effort": "настройка модели",
+      "openrouter_default_effort": "значение OpenRouter",
       "current_effort": " · {effort}",
       "current_effort_default": " · по умолчанию ({effort})",
       "openrouter_current": "OpenRouter · {model}",

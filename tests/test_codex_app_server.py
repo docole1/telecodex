@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from telecodex.codex.app_server import (
@@ -64,20 +65,43 @@ class CodexAppServerProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(("initialized", {}), rpc.notifications)
             await server.stop()
 
+    async def test_openrouter_provider_loads_a_custom_model_catalog(self) -> None:
+        rpc = FakeRpcProcess({"account": None, "requiresOpenaiAuth": False})
+        with patch(
+            "telecodex.codex.app_server.JsonRpcProcess.start",
+            new=AsyncMock(return_value=rpc),
+        ) as start:
+            server = CodexAppServer(
+                "/usr/bin/codex",
+                False,
+                lambda _event: None,
+                AsyncMock(),
+                provider_id=OPENROUTER_PROVIDER_ID,
+                ori_bin="/usr/local/bin/ori",
+            )
+            server.model_catalog_json_path = Path("/tmp/openrouter-models.json")
+            await server.start()
+            command_text = " ".join(start.await_args.args[0])
+            self.assertIn('model_catalog_json="/tmp/openrouter-models.json"', command_text)
+            await server.stop()
+
     async def test_openai_provider_still_requires_chatgpt_auth(self) -> None:
         rpc = FakeRpcProcess({"account": {"type": "apiKey"}, "requiresOpenaiAuth": False})
         with patch(
             "telecodex.codex.app_server.JsonRpcProcess.start",
             new=AsyncMock(return_value=rpc),
-        ):
+        ) as start:
             server = CodexAppServer(
                 "/usr/bin/codex",
                 False,
                 lambda _event: None,
                 AsyncMock(),
             )
+            server.model_catalog_json_path = Path("/tmp/openrouter-models.json")
             with self.assertRaises(CodexAuthenticationError):
                 await server.start()
+            command_text = " ".join(start.await_args.args[0])
+            self.assertNotIn("model_catalog_json", command_text)
             self.assertTrue(rpc.closed)
 
     async def test_openrouter_provider_rejects_openai_auth_requirement(self) -> None:

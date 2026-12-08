@@ -442,6 +442,7 @@ class FakeCodex:
         self.started = False
         self.closed = False
         self.models: list[CodexModel] = []
+        self.openrouter_models: dict[str, CodexModel] = {}
         self.model_provider = "openai"
         self.provider_model_calls: list[tuple[str, str | None, str | None]] = []
         self.thread_model: str | None = None
@@ -639,13 +640,20 @@ class FakeCodex:
         cwd: Path,
         *,
         model_provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        update_model: bool = False,
     ) -> str:
         self.fork_by_id_calls.append((thread_id, cwd))
         if self.fork_by_id_error is not None:
             raise self.fork_by_id_error
         if model_provider is not None:
             self.model_provider = model_provider
-        self.state.thread_id = "thread-forked-from-picker"
+        if update_model:
+            self.forked = True
+            self.state.selected_model = model
+            self.state.selected_effort = effort
+        self.state.thread_id = "thread-forked" if update_model else "thread-forked-from-picker"
         self.state.cwd = str(cwd)
         self.working_directory = cwd
         return self.state.thread_id
@@ -660,6 +668,9 @@ class FakeCodex:
 
     async def list_models(self) -> list[CodexModel]:
         return self.models
+
+    def openrouter_model_info(self, model_slug: str) -> CodexModel | None:
+        return self.openrouter_models.get(model_slug)
 
     def default_model(self, models: list[CodexModel]) -> str | None:
         return next((model.model for model in models if model.is_default), None)

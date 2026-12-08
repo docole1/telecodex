@@ -181,7 +181,8 @@ class ActiveWriterRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(codex.fork_by_id_calls, [("thread-locked", workspace)])
             self.assertEqual(codex.select_calls, [("thread-locked", workspace)])
-            self.assertEqual(codex.state.thread_id, "thread-forked-from-picker")
+            self.assertEqual(codex.state.thread_id, "thread-forked")
+            self.assertEqual(codex.model_provider, "openai")
             self.assertEqual(
                 telegram.edits[-1][2],
                 _catalog_text("chats.label.forked", label="CLI chat", path=workspace),

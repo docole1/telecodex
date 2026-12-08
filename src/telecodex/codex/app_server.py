@@ -45,6 +45,8 @@ class CodexAppServer:
         self.provider_id = provider_id
         self.ori_bin = ori_bin
         self.openrouter_base_url = openrouter_base_url
+        self.model_catalog_json_path: Path | None = None
+        self.model_catalog_model_slugs: tuple[str, ...] = ()
         self.rpc: JsonRpcProcess | None = None
         self.account: dict[str, Any] | None = None
 
@@ -90,6 +92,13 @@ class CodexAppServer:
             "-c",
             f"permissions.{WORKSPACE_PERMISSION_PROFILE}.network.enabled={str(self.network_access).lower()}",
         ]
+        if self.provider_id == OPENROUTER_PROVIDER_ID and self.model_catalog_json_path is not None:
+            command.extend(
+                [
+                    "-c",
+                    f"model_catalog_json={json.dumps(str(self.model_catalog_json_path))}",
+                ]
+            )
         for override in self._provider_config_overrides():
             command.extend(["-c", override])
         for override in self._permission_profile_overrides():

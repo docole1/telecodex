@@ -151,6 +151,26 @@ class FakeCodex:
         self.state.thread_id = "thread-forked"
         return "thread-forked"
 
+    async def fork_thread_by_id(
+        self,
+        _thread_id: str,
+        cwd: Path,
+        *,
+        model_provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        update_model: bool = False,
+    ) -> str:
+        if model_provider is not None:
+            self.model_provider = model_provider
+        if update_model:
+            self.state.selected_model = model
+            self.state.selected_effort = effort
+        self.state.thread_id = "thread-forked"
+        self.state.cwd = str(cwd)
+        self.working_directory = cwd
+        return "thread-forked"
+
     async def list_threads(self) -> list[CodexThread]:
         return self.threads
 

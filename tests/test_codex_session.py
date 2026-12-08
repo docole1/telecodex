@@ -2,14 +2,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from unittest.mock import AsyncMock
 import asyncio
 import tempfile
 import unittest
 from telecodex.codex.command_prompts import GOAL_CONTINUATION_PROMPT
 from telecodex.codex.rpc import RpcError
 from telecodex.codex.session import ActiveThreadWriterError, CodexChatBusyError, CodexGoal, CodexSession, GoalNotFoundError, GoalUnavailableError
+from telecodex.codex.app_server import OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID
 from telecodex.config import AppConfig
-from telecodex.state import PendingTurnState, RuntimeState, RuntimeStateStore, ThreadRuntimeState
+from telecodex.state import NewChatDefaults, PendingTurnState, RuntimeState, RuntimeStateStore, ThreadRuntimeState
 
 from multi_user_test_support import FakeAppServer
 
@@ -55,6 +57,85 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
                 on_assistant_message=on_assistant_message,
             )
         return session, app_server, store
+
+    async def test_openrouter_session_loads_a_catalog_for_its_selected_slug(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=workspace,
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=workspace / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            store = RuntimeStateStore(config.database_file).for_user(101)
+            slug = "deepseek/deepseek-v4.1-flash-1017"
+            store.save(RuntimeState(model_provider=OPENROUTER_PROVIDER_ID, selected_model=slug))
+            app_server = FakeAppServer(missing_thread=False)
+            app_server.provider_id = OPENROUTER_PROVIDER_ID
+            app_server.model_catalog_json_path = None
+            app_server.model_catalog_model_slugs = ()
+            catalog_path = workspace / "model-catalog.json"
+
+            async def no_status(*_args: Any) -> None:
+                return None
+
+            async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                return {}
+
+            with patch(
+                "telecodex.codex.session.openrouter_model_catalog_path",
+                new=AsyncMock(return_value=catalog_path),
+            ) as build_catalog:
+                session = CodexSession(
+                    config,
+                    store,
+                    no_status,
+                    no_status,
+                    no_status,
+                    no_prompt,
+                    app_server_factory=lambda *_args: app_server,
+                )
+                await session.start()
+
+            self.assertEqual(app_server.model_catalog_json_path, catalog_path)
+            self.assertEqual(app_server.model_catalog_model_slugs, (slug,))
+            self.assertEqual(app_server.start_calls, 1)
+            build_catalog.assert_awaited_once()
+
+    async def test_new_thread_restores_openai_defaults_after_openrouter_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, app_server, _store = self._build_session(
+                workspace,
+                "thread-openrouter",
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            app_server.provider_id = OPENROUTER_PROVIDER_ID
+            session.state.model_provider = OPENROUTER_PROVIDER_ID
+            session.state.selected_model = "deepseek/deepseek-v4.1-flash-1017"
+            session.state.selected_effort = "high"
+            session.state.selected_service_tier = "fast"
+            await session.new_thread(
+                workspace,
+                force=True,
+                new_chat_defaults=NewChatDefaults(
+                    selected_model="gpt-6-luna",
+                    selected_effort=None,
+                ),
+            )
+
+            self.assertEqual(session.state.model_provider, "openai")
+            self.assertEqual(session.state.selected_model, "gpt-6-luna")
+            self.assertIsNone(session.state.selected_effort)
+            self.assertIsNone(session.state.selected_service_tier)
+            self.assertEqual(session.model_provider, "openai")
 
     async def test_command_execution_activity_is_tracked_until_item_completion(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1177,6 +1258,50 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
                     token_usage={"context_tokens": 900, "model_context_window": 1000},
                 ),
             )
+
+    async def test_fork_to_new_model_does_not_copy_source_context_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, app_server, store = self._build_session(
+                workspace,
+                "thread-openrouter-source",
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            app_server.provider_id = OPENROUTER_PROVIDER_ID
+            session.state.model_provider = OPENROUTER_PROVIDER_ID
+            session.state.selected_model = "deepseek/deepseek-v4.1-flash-1017"
+            store.save(session.state)
+            store.save_thread(
+                "thread-openrouter-source",
+                ThreadRuntimeState(
+                    managed_by_telecodex=True,
+                    model_provider=OPENROUTER_PROVIDER_ID,
+                    token_usage={
+                        "context_tokens": 559452,
+                        "model_context_window": 996147,
+                    },
+                ),
+            )
+            app_server.responses["thread/fork"] = {
+                "thread": {"id": "thread-openai-copy", "cwd": str(workspace)}
+            }
+
+            forked_id = await session.fork_thread_by_id(
+                "thread-openrouter-source",
+                workspace,
+                model_provider=OPENAI_PROVIDER_ID,
+                model="gpt-6-luna",
+                effort="high",
+                update_model=True,
+            )
+
+            self.assertEqual(forked_id, "thread-openai-copy")
+            self.assertEqual(
+                store.load_thread("thread-openai-copy").token_usage,
+                None,
+            )
+            self.assertEqual(store.load_thread("thread-openai-copy").model_provider, OPENAI_PROVIDER_ID)
 
     async def test_manual_compaction_reports_events_without_empty_task_answer(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

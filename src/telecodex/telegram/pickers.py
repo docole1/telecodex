@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +28,7 @@ class ModelPicker:
     message_id: int | None = None
     effort_model_index: int | None = None
     awaiting_openrouter_model: bool = False
+    openrouter_model_slugs: set[str] = field(default_factory=set)
 
 
 @dataclass

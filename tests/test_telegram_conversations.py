@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import patch
 import tempfile
 import unittest
+from telecodex.codex.app_server import OPENROUTER_PROVIDER_ID
 from telecodex.codex.session import CodexBackgroundTerminal, CodexModel, CodexRecoverySnapshot, CodexSession
 from telecodex.config import AppConfig
 from telecodex.state import PendingTurnState, RuntimeState, RuntimeStateStore
@@ -693,6 +694,142 @@ class ModelEffortSelectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenRouterModelPickerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_openrouter_slug_shows_model_levels_and_saves_effort_to_openrouter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=Path(temp_dir),
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=Path(temp_dir) / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            telegram = FakeTelegram()
+            codex = FakeCodex()
+            codex.models = [CodexModel("gpt-6-luna", "GPT-6-Luna", True, ("low",), "low")]
+            slug = "deepseek/deepseek-v4.1-flash-1017"
+            codex.openrouter_models[slug] = CodexModel(
+                slug,
+                "DeepSeek V4.1 Flash 1017",
+                False,
+                ("max", "high", "low", "none"),
+                "high",
+            )
+            controller = TelegramUserController(config, telegram, object(), 101)  # type: ignore[arg-type]
+            controller.bind_codex(codex)  # type: ignore[arg-type]
+
+            await dispatch_user_update(controller, message_event(1, 1, 101, 101, "private", "/model"))
+            picker = controller.model_picker
+            assert picker is not None
+            token = picker.token
+            message_id = picker.message_id or 0
+            openrouter_button = next(
+                button
+                for row in telegram.reply_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["callback_data"] == f"m:{token}:o"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(2, "openrouter", 101, 101, message_id, openrouter_button["callback_data"]),
+            )
+            await dispatch_user_update(
+                controller,
+                message_event(3, 2, 101, 101, "private", slug),
+            )
+
+            self.assertEqual(picker.current_model, slug)
+            self.assertIn(slug, picker.openrouter_model_slugs)
+            self.assertEqual(picker.models[picker.effort_model_index].model, slug)  # type: ignore[index]
+            self.assertEqual(
+                telegram.edit_markups[-1]["inline_keyboard"][0][0]["callback_data"],
+                f"m:{token}:d",
+            )
+            effort_buttons = [
+                button
+                for row in telegram.edit_markups[-1]["inline_keyboard"]
+                for button in row
+            ]
+            self.assertFalse(any("Средний" in button["text"] for button in effort_buttons))
+            low_button = next(button for button in effort_buttons if button["text"] == "Низкий (low)")
+            await dispatch_user_update(
+                controller,
+                callback_event(4, "select-low", 101, 101, message_id, low_button["callback_data"]),
+            )
+
+            self.assertEqual(
+                codex.provider_model_calls,
+                [
+                    (OPENROUTER_PROVIDER_ID, slug, None),
+                    (OPENROUTER_PROVIDER_ID, slug, "low"),
+                ],
+            )
+            self.assertEqual((picker.current_model, picker.current_effort), (slug, "low"))
+
+    async def test_active_openrouter_slug_is_restored_into_model_picker(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=Path(temp_dir),
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=Path(temp_dir) / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            telegram = FakeTelegram()
+            codex = FakeCodex()
+            slug = "anthropic/claude-opus-5"
+            codex.model_provider = OPENROUTER_PROVIDER_ID
+            codex.state.selected_model = slug
+            codex.openrouter_models[slug] = CodexModel(
+                slug,
+                "Claude Opus 5",
+                False,
+                ("max", "xhigh", "high", "medium", "low"),
+                "high",
+            )
+            controller = TelegramUserController(config, telegram, object(), 101)  # type: ignore[arg-type]
+            controller.bind_codex(codex)  # type: ignore[arg-type]
+
+            await dispatch_user_update(controller, message_event(1, 1, 101, 101, "private", "/model"))
+
+            picker = controller.model_picker
+            assert picker is not None
+            self.assertIn(slug, picker.openrouter_model_slugs)
+            self.assertIn(slug, [model.model for model in picker.models])
+            await dispatch_user_update(
+                controller,
+                callback_event(2, "choose-claude", 101, 101, picker.message_id or 0, f"m:{picker.token}:s:0"),
+            )
+            labels = [
+                button["text"]
+                for row in telegram.edit_markups[-1]["inline_keyboard"]
+                for button in row
+            ]
+            self.assertTrue(any("Максимальный (max)" in label for label in labels))
+            max_button = next(
+                button
+                for row in telegram.edit_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["text"] == "Максимальный (max)"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(3, "select-max", 101, 101, picker.message_id or 0, max_button["callback_data"]),
+            )
+            self.assertEqual(
+                codex.provider_model_calls,
+                [(OPENROUTER_PROVIDER_ID, slug, "max")],
+            )
+
     async def test_slug_input_is_consumed_and_can_be_cancelled_by_a_command(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = AppConfig(

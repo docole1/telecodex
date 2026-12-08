@@ -277,8 +277,8 @@
     "buttons": {
       "reset": "Reset model settings",
       "openrouter": "OpenRouter: enter slug",
-      "cancel_input": "Cancel",
       "default_effort": "Default ({effort})",
+      "effort_default": "Provider default",
       "back": "‹ Back to models",
       "effort_names": {
         "none": "No reasoning (none)",
@@ -293,6 +293,7 @@
     "values": {
       "busy_notice": "\nThe task is already running; the selection will apply to the next one.",
       "codex_default_effort": "model setting",
+      "openrouter_default_effort": "OpenRouter default",
       "current_effort": " · {effort}",
       "current_effort_default": " · default ({effort})",
       "openrouter_current": "OpenRouter · {model}",

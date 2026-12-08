@@ -91,6 +91,23 @@ class TelegramSettingsController:
         try:
             codex = self._codex()
             models = await codex.list_models()
+            provider_id = getattr(codex, "model_provider", OPENAI_PROVIDER_ID)
+            current_model = codex.selected_model
+            openrouter_model_slugs: set[str] = set()
+            model_info_reader = getattr(codex, "openrouter_model_info", None)
+            if provider_id == OPENROUTER_PROVIDER_ID and current_model:
+                openrouter_model_slugs.add(current_model)
+                if callable(model_info_reader):
+                    model_info = model_info_reader(current_model)
+                    if model_info is not None:
+                        existing_index = next(
+                            (index for index, model in enumerate(models) if model.model == current_model),
+                            None,
+                        )
+                        if existing_index is None:
+                            models.append(model_info)
+                        else:
+                            models[existing_index] = model_info
         except Exception as exc:
             self._log_failure(
                 "Could not list Codex models",
@@ -120,6 +137,7 @@ class TelegramSettingsController:
             page=0,
             current_model=current_model,
             current_effort=current_effort,
+            openrouter_model_slugs=openrouter_model_slugs,
         )
         message = await self.telegram.send_message(
             chat_id,
@@ -154,8 +172,9 @@ class TelegramSettingsController:
                 reply_to_message_id=incoming.message_id,
             )
             return True
+        codex = self._codex()
         try:
-            await self._codex().select_model_for_provider(
+            await codex.select_model_for_provider(
                 OPENROUTER_PROVIDER_ID,
                 model_id,
                 None,
@@ -176,6 +195,21 @@ class TelegramSettingsController:
         picker.current_model = model_id
         picker.current_effort = None
         picker.awaiting_openrouter_model = False
+        picker.openrouter_model_slugs.add(model_id)
+        model_info_reader = getattr(codex, "openrouter_model_info", None)
+        model_info = model_info_reader(model_id) if callable(model_info_reader) else None
+        if model_info is not None:
+            existing_index = next(
+                (index for index, model in enumerate(picker.models) if model.model == model_id),
+                None,
+            )
+            if existing_index is None:
+                picker.models.append(model_info)
+                existing_index = len(picker.models) - 1
+            else:
+                picker.models[existing_index] = model_info
+            if model_info.supported_reasoning_efforts or model_info.default_reasoning_effort:
+                picker.effort_model_index = existing_index
         await self._restore_model_picker(incoming.chat_id, picker)
         await self.telegram.send_message(
             incoming.chat_id,
@@ -1119,8 +1153,13 @@ class TelegramSettingsController:
                 return
 
             try:
+                provider_id = (
+                    OPENROUTER_PROVIDER_ID
+                    if model.model in picker.openrouter_model_slugs
+                    else OPENAI_PROVIDER_ID
+                )
                 await self._codex().select_model_for_provider(
-                    OPENAI_PROVIDER_ID,
+                    provider_id,
                     model.model,
                     effort,
                 )
@@ -1215,6 +1254,40 @@ class TelegramSettingsController:
             if model_index < 0 or model_index >= len(picker.models):
                 await self.telegram.answer_callback_query(incoming.callback_id, self._text("models.label.unknown"))
                 return
+            model = picker.models[model_index]
+            if not model.supported_reasoning_efforts and model.default_reasoning_effort is None:
+                provider_id = (
+                    OPENROUTER_PROVIDER_ID
+                    if model.model in picker.openrouter_model_slugs
+                    else OPENAI_PROVIDER_ID
+                )
+                try:
+                    await self._codex().select_model_for_provider(provider_id, model.model, None)
+                except Exception as exc:
+                    self._log_failure(
+                        "Could not select Codex model",
+                        exc,
+                        event="telegram.model.select_failed",
+                        model=model.model,
+                    )
+                    await self.telegram.answer_callback_query(
+                        incoming.callback_id,
+                        self._text("models.label.selection_failed"),
+                    )
+                    return
+                picker.current_model = model.model
+                picker.current_effort = None
+                await self.telegram.answer_callback_query(
+                    incoming.callback_id,
+                    self._text("models.label.selection_saved"),
+                )
+                await self._edit_message(
+                    incoming.chat_id,
+                    incoming.message_id,
+                    self._model_picker_text(picker),
+                    self._model_picker_keyboard(picker),
+                )
+                return
             picker.effort_model_index = model_index
             await self.telegram.answer_callback_query(incoming.callback_id)
             await self._edit_message(
@@ -1246,7 +1319,11 @@ class TelegramSettingsController:
             default_effort = (
                 self._effort_label(model.default_reasoning_effort)
                 if model.default_reasoning_effort
-                else self._text("models.values.codex_default_effort")
+                else self._text(
+                    "models.values.openrouter_default_effort"
+                    if model.model in picker.openrouter_model_slugs
+                    else "models.values.codex_default_effort"
+                )
             )
             return self._text(
                 "models.label.effort_prompt",
@@ -1286,7 +1363,7 @@ class TelegramSettingsController:
         if picker.awaiting_openrouter_model:
             return {
                 "inline_keyboard": [[
-                    {"text": self._text("models.buttons.cancel_input"), "callback_data": f"m:{picker.token}:x"}
+                    {"text": self._text("common.buttons.back"), "callback_data": f"m:{picker.token}:x"}
                 ]]
             }
         selected_model = picker.current_model
@@ -1295,10 +1372,14 @@ class TelegramSettingsController:
             rows: list[list[dict[str, str]]] = []
             default_effort = model.default_reasoning_effort
             current_effort = picker.current_effort if selected_model == model.model else None
-            if default_effort:
-                default_label = self._text(
-                    "models.buttons.default_effort",
-                    effort=self._effort_label(default_effort),
+            if default_effort or model.supported_reasoning_efforts:
+                default_label = (
+                    self._text(
+                        "models.buttons.default_effort",
+                        effort=self._effort_label(default_effort),
+                    )
+                    if default_effort
+                    else self._text("models.buttons.effort_default")
                 )
                 default_label = self._selected_button_label(
                     default_label,
