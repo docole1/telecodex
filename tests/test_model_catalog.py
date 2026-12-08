@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, patch
 from telecodex.codex.model_catalog import (
     OpenRouterModelCatalogError,
     _openrouter_model_alias,
+    openrouter_catalog_context_window,
+    openrouter_catalog_effective_context_window,
     openrouter_catalog_model,
     openrouter_model_catalog_path,
 )
@@ -221,7 +223,11 @@ class OpenRouterModelCatalogTests(unittest.IsolatedAsyncioTestCase):
             path = Path(temp_dir) / "catalog.json"
             path.write_text(json.dumps({"models": [alias]}), encoding="utf-8")
             model = openrouter_catalog_model(path, slug)
+            context_window = openrouter_catalog_context_window(path, slug)
+            effective_context_window = openrouter_catalog_effective_context_window(path, slug)
 
         self.assertIsNotNone(model)
         self.assertEqual(model.supported_reasoning_efforts, ("max", "high", "low", "none"))
         self.assertEqual(model.default_reasoning_effort, "high")
+        self.assertEqual(context_window, 1_048_576)
+        self.assertEqual(effective_context_window, 996_147)

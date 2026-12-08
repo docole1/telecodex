@@ -18,7 +18,12 @@ from telecodex.codex.app_server import (
 )
 from telecodex.codex.mcp import McpServer
 from telecodex.codex.mcp_session import CodexMcpSession
-from telecodex.codex.model_catalog import openrouter_catalog_model, openrouter_model_catalog_path
+from telecodex.codex.model_catalog import (
+    openrouter_catalog_context_window,
+    openrouter_catalog_effective_context_window,
+    openrouter_catalog_model,
+    openrouter_model_catalog_path,
+)
 from telecodex.codex.settings import CodexSettings
 from telecodex.codex.turn_history import CodexTurnHistory
 from telecodex.codex.permissions import (
@@ -3112,6 +3117,7 @@ class CodexSession:
         if hasattr(self.app_server, "model_catalog_json_path"):
             self.app_server.model_catalog_json_path = None
             self.app_server.model_catalog_model_slugs = ()
+            self.app_server.model_context_window_override = None
         if new_chat_defaults is not None:
             self.state.selected_model = new_chat_defaults.selected_model
             self.state.selected_effort = new_chat_defaults.selected_effort
@@ -3453,6 +3459,14 @@ class CodexSession:
         window = usage.get("model_context_window")
         if not isinstance(used, int):
             return self._text("common.values.no_data")
+        if self.model_provider == OPENROUTER_PROVIDER_ID:
+            model_slug = self.settings_manager.thread_model or self.state.selected_model
+            catalog_window = openrouter_catalog_effective_context_window(
+                getattr(self.app_server, "model_catalog_json_path", None),
+                model_slug or "",
+            )
+            if catalog_window is not None:
+                window = catalog_window
         if isinstance(window, int) and window > 0:
             percent = max(0, min(100, round(used * 100 / window)))
             return self._text(
@@ -3763,7 +3777,21 @@ class CodexSession:
         if provider_id != OPENROUTER_PROVIDER_ID:
             target_models: tuple[str, ...] = ()
             target_path: Path | None = None
+            target_context_window: int | None = None
         else:
+            requested_models = tuple(
+                slug.strip()
+                for slug in model_slugs
+                if isinstance(slug, str) and slug.strip()
+            )
+            active_model_slug = next(
+                (
+                    slug
+                    for slug in reversed(requested_models)
+                    if "/" in slug or slug.startswith("@preset/")
+                ),
+                requested_models[-1] if requested_models else None,
+            )
             target_models = tuple(
                 sorted(
                     self._openrouter_catalog_models
@@ -3798,10 +3826,22 @@ class CodexSession:
                     return False
                 if target_path is None:
                     target_models = ()
+            if active_model_slug is None and target_models:
+                active_model_slug = target_models[-1]
+            target_context_window = (
+                openrouter_catalog_context_window(target_path, active_model_slug)
+                if target_path is not None and active_model_slug is not None
+                else None
+            )
 
         current_path = getattr(self.app_server, "model_catalog_json_path", None)
         current_models = tuple(getattr(self.app_server, "model_catalog_model_slugs", ()))
-        if current_path == target_path and current_models == target_models:
+        current_context_window = getattr(self.app_server, "model_context_window_override", None)
+        if (
+            current_path == target_path
+            and current_models == target_models
+            and current_context_window == target_context_window
+        ):
             self._openrouter_catalog_models = set(target_models)
             return False
 
@@ -3810,6 +3850,7 @@ class CodexSession:
             await self.app_server.stop()
         self.app_server.model_catalog_json_path = target_path
         self.app_server.model_catalog_model_slugs = target_models
+        self.app_server.model_context_window_override = target_context_window
         self._openrouter_catalog_models = set(target_models)
         self._loaded_thread_id = None
         if was_running:
@@ -3838,6 +3879,7 @@ class CodexSession:
             if hasattr(self.app_server, "model_catalog_json_path"):
                 self.app_server.model_catalog_json_path = None
                 self.app_server.model_catalog_model_slugs = ()
+                self.app_server.model_context_window_override = None
         self._loaded_thread_id = None
         self._goal = None
         self._goal_thread_id = None

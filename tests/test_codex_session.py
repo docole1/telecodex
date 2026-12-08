@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import patch
 from unittest.mock import AsyncMock
 import asyncio
+import json
 import tempfile
 import unittest
 from telecodex.codex.command_prompts import GOAL_CONTINUATION_PROMPT
@@ -88,10 +89,16 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
             async def no_prompt(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
                 return {}
 
-            with patch(
-                "telecodex.codex.session.openrouter_model_catalog_path",
-                new=AsyncMock(return_value=catalog_path),
-            ) as build_catalog:
+            with (
+                patch(
+                    "telecodex.codex.session.openrouter_model_catalog_path",
+                    new=AsyncMock(return_value=catalog_path),
+                ) as build_catalog,
+                patch(
+                    "telecodex.codex.session.openrouter_catalog_context_window",
+                    return_value=1_048_576,
+                ) as read_context_window,
+            ):
                 session = CodexSession(
                     config,
                     store,
@@ -105,8 +112,58 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(app_server.model_catalog_json_path, catalog_path)
             self.assertEqual(app_server.model_catalog_model_slugs, (slug,))
+            self.assertEqual(app_server.model_context_window_override, 1_048_576)
             self.assertEqual(app_server.start_calls, 1)
             build_catalog.assert_awaited_once()
+            read_context_window.assert_called_once_with(catalog_path, slug)
+
+    async def test_openrouter_status_uses_current_model_window_over_stale_usage_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            slug = "deepseek/deepseek-v4.1-flash-1017"
+            session, app_server, store = self._build_session(
+                workspace,
+                "thread-openrouter-status",
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            catalog_path = workspace / "model-catalog.json"
+            catalog_path.write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "slug": slug,
+                                "context_window": 1_048_576,
+                                "max_context_window": 1_048_576,
+                                "effective_context_window_percent": 95,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            app_server.provider_id = OPENROUTER_PROVIDER_ID
+            app_server.model_catalog_json_path = catalog_path
+            session.state.model_provider = OPENROUTER_PROVIDER_ID
+            session.state.selected_model = slug
+            session.settings_manager._thread_model = slug
+            store.save(session.state)
+            store.save_thread(
+                "thread-openrouter-status",
+                ThreadRuntimeState(
+                    model_provider=OPENROUTER_PROVIDER_ID,
+                    token_usage={
+                        "context_tokens": 50_000,
+                        "model_context_window": 258_400,
+                    },
+                ),
+            )
+
+            status = session._status_context_usage()
+
+            self.assertIn("/ 996K токенов", status)
+            self.assertNotIn("/ 258K токенов", status)
 
     async def test_new_thread_restores_openai_defaults_after_openrouter_selection(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -136,6 +193,7 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(session.state.selected_effort)
             self.assertIsNone(session.state.selected_service_tier)
             self.assertEqual(session.model_provider, "openai")
+            self.assertIsNone(app_server.model_context_window_override)
 
     async def test_command_execution_activity_is_tracked_until_item_completion(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

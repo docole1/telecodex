@@ -47,6 +47,7 @@ class CodexAppServer:
         self.openrouter_base_url = openrouter_base_url
         self.model_catalog_json_path: Path | None = None
         self.model_catalog_model_slugs: tuple[str, ...] = ()
+        self.model_context_window_override: int | None = None
         self.rpc: JsonRpcProcess | None = None
         self.account: dict[str, Any] | None = None
 
@@ -99,6 +100,12 @@ class CodexAppServer:
                     f"model_catalog_json={json.dumps(str(self.model_catalog_json_path))}",
                 ]
             )
+        if (
+            self.provider_id == OPENROUTER_PROVIDER_ID
+            and isinstance(self.model_context_window_override, int)
+            and self.model_context_window_override > 0
+        ):
+            command.extend(["-c", f"model_context_window={self.model_context_window_override}"])
         for override in self._provider_config_overrides():
             command.extend(["-c", override])
         for override in self._permission_profile_overrides():

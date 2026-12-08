@@ -296,23 +296,7 @@ def _positive_int(value: Any) -> int | None:
 
 def openrouter_catalog_model(catalog_path: Path | None, model_slug: str) -> CodexModel | None:
     """Read a hidden OpenRouter alias as a model-picker entry."""
-    if catalog_path is None:
-        return None
-    try:
-        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    models = catalog.get("models") if isinstance(catalog, dict) else None
-    if not isinstance(models, list):
-        return None
-    entry = next(
-        (
-            model
-            for model in models
-            if isinstance(model, dict) and model.get("slug") == model_slug
-        ),
-        None,
-    )
+    entry = _catalog_entry(catalog_path, model_slug)
     if entry is None:
         return None
     raw_levels = entry.get("supported_reasoning_levels")
@@ -335,6 +319,55 @@ def openrouter_catalog_model(catalog_path: Path | None, model_slug: str) -> Code
         default_reasoning_effort=(
             default_effort if isinstance(default_effort, str) and default_effort else None
         ),
+    )
+
+
+def openrouter_catalog_context_window(catalog_path: Path | None, model_slug: str) -> int | None:
+    """Return the model's maximum context window from its Codex alias entry."""
+    entry = _catalog_entry(catalog_path, model_slug)
+    if entry is None:
+        return None
+    return _positive_int(entry.get("max_context_window")) or _positive_int(
+        entry.get("context_window")
+    )
+
+
+def openrouter_catalog_effective_context_window(
+    catalog_path: Path | None,
+    model_slug: str,
+) -> int | None:
+    """Return the usable context window Codex reports for an OpenRouter alias."""
+    entry = _catalog_entry(catalog_path, model_slug)
+    if entry is None:
+        return None
+    context_window = _positive_int(entry.get("max_context_window")) or _positive_int(
+        entry.get("context_window")
+    )
+    if context_window is None:
+        return None
+    percent = entry.get("effective_context_window_percent")
+    if type(percent) is int and 0 < percent <= 100:
+        return context_window * percent // 100
+    return context_window
+
+
+def _catalog_entry(catalog_path: Path | None, model_slug: str) -> dict[str, Any] | None:
+    if catalog_path is None:
+        return None
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    models = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(models, list):
+        return None
+    return next(
+        (
+            model
+            for model in models
+            if isinstance(model, dict) and model.get("slug") == model_slug
+        ),
+        None,
     )
 
 

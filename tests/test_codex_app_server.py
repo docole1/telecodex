@@ -80,9 +80,11 @@ class CodexAppServerProviderTests(unittest.IsolatedAsyncioTestCase):
                 ori_bin="/usr/local/bin/ori",
             )
             server.model_catalog_json_path = Path("/tmp/openrouter-models.json")
+            server.model_context_window_override = 1_048_576
             await server.start()
             command_text = " ".join(start.await_args.args[0])
             self.assertIn('model_catalog_json="/tmp/openrouter-models.json"', command_text)
+            self.assertIn("model_context_window=1048576", command_text)
             await server.stop()
 
     async def test_openai_provider_still_requires_chatgpt_auth(self) -> None:
@@ -98,10 +100,12 @@ class CodexAppServerProviderTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(),
             )
             server.model_catalog_json_path = Path("/tmp/openrouter-models.json")
+            server.model_context_window_override = 1_048_576
             with self.assertRaises(CodexAuthenticationError):
                 await server.start()
             command_text = " ".join(start.await_args.args[0])
             self.assertNotIn("model_catalog_json", command_text)
+            self.assertNotIn("model_context_window", command_text)
             self.assertTrue(rpc.closed)
 
     async def test_openrouter_provider_rejects_openai_auth_requirement(self) -> None:

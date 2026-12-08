@@ -830,6 +830,7 @@ class FakeAppServer:
         active_writer_on_resume: bool = False,
     ) -> None:
         self.is_running = False
+        self.model_context_window_override: int | None = None
         self.start_calls = 0
         self.stop_calls = 0
         self.requests: list[tuple[str, dict[str, Any]]] = []
