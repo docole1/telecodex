@@ -67,7 +67,9 @@ not invent alternatives. `none` is omitted when reasoning is mandatory. Alias
 creation requires a positive `context_length`. A preset with fallback models
 uses the smallest known context window and the effort levels common to all
 fallback models. When the preset sets `reasoning.effort`, the picker uses that
-as its default. Catalog cache entries include the active preset version id.
+as its default. OpenRouter aliases use direct local Codex tools rather than the
+bundled model's Code Mode or multi-agent routing. Catalog cache entries include
+the active preset version id.
 
 The OpenRouter app-server receives `model_context_window` set to the selected
 model's maximum context length. The alias applies Codex's effective-window

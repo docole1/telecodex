@@ -39,6 +39,28 @@ class FakeRpcProcess:
 
 
 class CodexAppServerProviderTests(unittest.IsolatedAsyncioTestCase):
+    def test_codex_command_name_resolves_to_path_for_sandbox_access(self) -> None:
+        server = CodexAppServer(
+            "codex",
+            False,
+            lambda _event: None,
+            AsyncMock(),
+        )
+        with patch(
+            "telecodex.codex.app_server.shutil.which",
+            return_value="/opt/codex/bin/codex",
+        ):
+            filesystem = server._filesystem_profile_override()
+            permission_profiles = server._permission_profile_overrides()
+
+        executable_rule = '"/opt/codex/bin/codex" = "read"'
+        self.assertIn(executable_rule, filesystem)
+        filesystem_profiles = [
+            profile for profile in permission_profiles if ".filesystem=" in profile
+        ]
+        self.assertEqual(len(filesystem_profiles), 2)
+        self.assertTrue(all(executable_rule in profile for profile in filesystem_profiles))
+
     async def test_openrouter_provider_uses_ori_helper_without_openai_auth(self) -> None:
         rpc = FakeRpcProcess({"account": None, "requiresOpenaiAuth": False})
         with patch(

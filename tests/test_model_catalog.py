@@ -110,6 +110,8 @@ class OpenRouterModelCatalogTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(alias["default_reasoning_level"], "high")
                 self.assertTrue(alias["supports_reasoning_effort_updates"])
+                self.assertIsNone(alias["tool_mode"])
+                self.assertIsNone(alias["multi_agent_version"])
                 self.assertEqual(alias["service_tiers"], [])
                 self.assertIsNone(alias["default_service_tier"])
                 self.assertEqual(
@@ -176,6 +178,8 @@ class OpenRouterModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alias["description"], "DeepSeek with selected providers")
         self.assertEqual(alias["context_window"], 1_048_576)
         self.assertEqual(alias["default_reasoning_level"], "max")
+        self.assertIsNone(alias["tool_mode"])
+        self.assertIsNone(alias["multi_agent_version"])
         self.assertEqual(
             alias["supported_reasoning_levels"],
             [

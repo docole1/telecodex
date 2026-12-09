@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -22,7 +23,7 @@ from telecodex.codex.openrouter_presets import (
 from telecodex.codex.types import CodexModel
 
 MODEL_CATALOG_CACHE_SECONDS = 60 * 60
-MODEL_CATALOG_SCHEMA_VERSION = 4
+MODEL_CATALOG_SCHEMA_VERSION = 6
 _BASE_MODEL_SLUG = "gpt-6-luna"
 _MISSING = object()
 _GATEWAY_REASONING_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
@@ -81,7 +82,7 @@ async def openrouter_model_catalog_path(
 
     cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     cache_dir.chmod(0o700)
-    executable = Path(codex_bin).expanduser().resolve()
+    executable = Path(shutil.which(codex_bin) or codex_bin).expanduser().resolve()
     try:
         executable_stat = executable.stat()
         executable_fingerprint = f"{executable}:{executable_stat.st_size}:{executable_stat.st_mtime_ns}"
@@ -505,6 +506,11 @@ def _openrouter_model_alias(
             ],
             "default_reasoning_level": default_effort,
             "supports_reasoning_effort_updates": supports_effort_updates,
+            # The bundled OpenAI model may use Code Mode and multi-agent
+            # function routing. OpenRouter-compatible providers need the
+            # app-server's direct local tool calls instead.
+            "tool_mode": None,
+            "multi_agent_version": None,
             "supports_search_tool": False,
             "experimental_supported_tools": [],
             "use_responses_lite": False,

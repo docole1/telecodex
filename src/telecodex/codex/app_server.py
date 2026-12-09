@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -197,16 +198,21 @@ class CodexAppServer:
         ]
 
     def _filesystem_profile_override(self) -> str:
+        executable = self._codex_executable_path()
         rules = {
             ":root": "deny",
             ":minimal": "read",
-            str(Path(self.codex_bin).resolve()): "read",
+            executable: "read",
         }
         entries = ", ".join(f"{json.dumps(path)} = {json.dumps(access)}" for path, access in rules.items())
         return f"permissions.{WORKSPACE_PERMISSION_PROFILE}.filesystem={{ {entries} }}"
 
+    def _codex_executable_path(self) -> str:
+        executable = shutil.which(self.codex_bin) or self.codex_bin
+        return str(Path(executable).expanduser().resolve())
+
     def _permission_profile_overrides(self) -> list[str]:
-        executable = str(Path(self.codex_bin).resolve())
+        executable = self._codex_executable_path()
         ask_rules = {
             ":root": "deny",
             ":minimal": "read",
