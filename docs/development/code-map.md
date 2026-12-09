@@ -49,6 +49,7 @@ number. Re-check the source before relying on a description.
 | `src/telecodex/codex/__init__.py` | Package marker for Codex app-server integration. |
 | `src/telecodex/codex/app_server.py` | `CodexAppServer`: launches app-server over stdio, validates authentication, and builds its environment. |
 | `src/telecodex/codex/model_catalog.py` | OpenRouter model metadata, hidden Codex aliases, context limits, and reasoning-effort options. |
+| `src/telecodex/codex/openrouter_presets.py` | Read-only OpenRouter preset listing, version lookup, and metadata contracts. |
 | `src/telecodex/codex/rpc.py` | `JsonRpcProcess`: JSON-RPC transport over subprocess stdio. |
 | `src/telecodex/codex/session.py` | `CodexSession`: selected thread, turns, app-server events, recovery, and bot-exposed Codex features. |
 | `src/telecodex/codex/settings.py` | Model, effort, service-tier, skill, memory, and collaboration-mode RPC settings. |
@@ -120,7 +121,8 @@ number. Re-check the source before relying on a description.
 | `tests/test_i18n.py` | Catalog loading, language lookup, and formatting. |
 | `tests/test_logging_config.py` | Structured output, redaction, exception traces, and log-context propagation. |
 | `tests/test_mcp.py` | MCP validation, env filtering, config/OAuth flow, elicitation, and safe activity output. |
-| `tests/test_model_catalog.py` | OpenRouter context and reasoning metadata, alias construction, and cache behavior. |
+| `tests/test_model_catalog.py` | OpenRouter model/preset context, reasoning metadata, alias construction, and cache behavior. |
+| `tests/test_openrouter_presets.py` | OpenRouter preset API pagination, active-version parsing, and invalid-response handling. |
 | `tests/test_multi_user.py` | User/group context routing, shared state, and operator authorization. |
 | `tests/test_nonideal_user_flows.py` | Workspace switching, shell/Codex separation, and chat-copy behavior. |
 | `tests/test_recovery_supervisor.py` | Pending-turn reconciliation, quiet-turn offers, and systemd notifier behavior. |

@@ -55,7 +55,10 @@ def validate_env_name(name: str) -> str:
 
 
 def is_protected_env_name(name: str) -> bool:
-    return name == "TELECODEX_MCP_ENV_VARS" or name.startswith(_PROTECTED_ENV_PREFIXES)
+    return (
+        name in {"TELECODEX_MCP_ENV_VARS", "OPENROUTER_MANAGEMENT_KEY"}
+        or name.startswith(_PROTECTED_ENV_PREFIXES)
+    )
 
 
 def validate_requested_env_names(names: tuple[str, ...], allowed: tuple[str, ...]) -> tuple[str, ...]:

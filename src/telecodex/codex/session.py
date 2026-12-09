@@ -24,6 +24,11 @@ from telecodex.codex.model_catalog import (
     openrouter_catalog_model,
     openrouter_model_catalog_path,
 )
+from telecodex.codex.openrouter_presets import (
+    OpenRouterPreset,
+    OpenRouterPresetsError,
+    list_openrouter_presets as fetch_openrouter_presets,
+)
 from telecodex.codex.settings import CodexSettings
 from telecodex.codex.turn_history import CodexTurnHistory
 from telecodex.codex.permissions import (
@@ -144,6 +149,8 @@ class CodexSession:
         self._manual_compaction_started_at: float | None = None
         self._manual_compaction_requested = False
         self._openrouter_catalog_models: set[str] = set()
+        self._openrouter_presets_cache: tuple[OpenRouterPreset, ...] | None = None
+        self._openrouter_presets_cached_at = 0.0
         self._manual_compaction_barrier_future: asyncio.Future[None] | None = None
         self._manual_compaction_task: asyncio.Task[None] | None = None
         self._background_terminal_api_supported: bool | None = None
@@ -991,8 +998,30 @@ class CodexSession:
             model_slug=ordered_slugs[0],
             additional_model_slugs=ordered_slugs[1:],
             cache_dir=self.config.database_file.parent / "model_catalogs",
+            management_key=self.config.openrouter_management_key,
         )
         return openrouter_catalog_model(catalog_path, selected_slug)
+
+    async def list_openrouter_presets(self, *, force_refresh: bool = False) -> list[OpenRouterPreset]:
+        """Return active presets visible to the configured read-only management key."""
+        management_key = self.config.openrouter_management_key
+        if not management_key:
+            raise OpenRouterPresetsError(
+                "Set OPENROUTER_MANAGEMENT_KEY with Presets read access to list presets"
+            )
+        if (
+            not force_refresh
+            and self._openrouter_presets_cache is not None
+            and epoch_time() - self._openrouter_presets_cached_at < 60
+        ):
+            return list(self._openrouter_presets_cache)
+        presets = await fetch_openrouter_presets(
+            base_url=self.config.openrouter_base_url or "https://openrouter.ai/api/v1",
+            management_key=management_key,
+        )
+        self._openrouter_presets_cache = tuple(presets)
+        self._openrouter_presets_cached_at = epoch_time()
+        return list(presets)
 
     async def refresh_thread_provider(self) -> None:
         thread_id = self.state.thread_id
@@ -3837,6 +3866,7 @@ class CodexSession:
                         model_slug=target_models[0],
                         additional_model_slugs=target_models[1:],
                         cache_dir=self.config.database_file.parent / "model_catalogs",
+                        management_key=self.config.openrouter_management_key,
                     )
                 except Exception as exc:
                     log_exception(

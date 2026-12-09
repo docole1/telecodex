@@ -48,15 +48,26 @@ the bundled Codex model catalog and the service user's active Codex Home
 configuration, including `model_context_window` and
 `model_auto_compact_token_limit`.
 
-`/model` accepts an OpenRouter slug such as `provider/model`. TeleCodex loads
-that model's context length and available reasoning settings from OpenRouter's
-model catalog, then builds a hidden Codex catalog alias for the OpenRouter
-app-server. The alias records model-specific reasoning efforts, its default,
-and whether reasoning is mandatory. The picker uses `supported_efforts` from
-the model entry; a `null` list expands to the documented gateway levels. If
-only `default_effort` is reported, the picker offers that provider default but
-does not invent alternative levels. `none` is omitted when reasoning is
-mandatory. Alias creation requires a positive `context_length`.
+`/model` accepts an OpenRouter slug such as `provider/model` and lists OpenRouter
+presets when `OPENROUTER_MANAGEMENT_KEY` is configured. A preset is applied as
+the OpenRouter model id `@preset/<slug>`, so its model, provider routing,
+fallbacks, and other request settings remain managed in OpenRouter. The
+management key needs `Presets → Read Only` access in the same workspace as Ori's
+inference key. It is used only by TeleCodex for preset discovery and metadata;
+it is not passed to Codex app-server or shell subprocesses.
+
+For ordinary slugs, TeleCodex loads context length and reasoning settings from
+OpenRouter's model catalog. For presets, it reads the active preset version,
+then builds a hidden Codex catalog alias from its underlying model metadata.
+The alias records model-specific reasoning efforts, its default, and whether
+reasoning is mandatory. The picker uses `supported_efforts` from the model
+entry; a `null` list expands to the documented gateway levels. If only
+`default_effort` is reported, the picker offers that provider default but does
+not invent alternatives. `none` is omitted when reasoning is mandatory. Alias
+creation requires a positive `context_length`. A preset with fallback models
+uses the smallest known context window and the effort levels common to all
+fallback models. When the preset sets `reasoning.effort`, the picker uses that
+as its default. Catalog cache entries include the active preset version id.
 
 The OpenRouter app-server receives `model_context_window` set to the selected
 model's maximum context length. The alias applies Codex's effective-window

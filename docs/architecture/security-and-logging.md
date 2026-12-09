@@ -16,8 +16,10 @@
   Codex's command sandbox.
 - MCP environment forwarding is restricted by `TELECODEX_MCP_ENV_VARS` and
   explicit variable references in server configuration. Protected
-  `TELECODEX_*`, `TELEGRAM_*`, `CODEX_*`, and `OPENAI_*` variables are never
-  forwarded.
+  `TELECODEX_*`, `TELEGRAM_*`, `CODEX_*`, and `OPENAI_*` variables, plus
+  `OPENROUTER_MANAGEMENT_KEY`, are never forwarded.
+- `OPENROUTER_MANAGEMENT_KEY` is used only for preset metadata requests. Shell,
+  MCP, and Codex app-server subprocesses do not receive it.
 - `CODEX_NETWORK_ACCESS=false` disables network access for Codex commands in
   the configured sandboxed permission profiles. It does not disable built-in
   web search, MCP server traffic, or Codex app-server service requests. The

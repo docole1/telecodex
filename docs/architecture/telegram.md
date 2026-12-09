@@ -41,6 +41,12 @@ confirming a provider change creates a separate thread and keeps the original
 unchanged. OpenRouter provider and model state are stored with the Codex thread,
 so resuming it restores the same provider.
 
+The picker also lists active OpenRouter presets when `OPENROUTER_MANAGEMENT_KEY`
+is configured. It reads preset names and current versions from the same
+OpenRouter workspace used by Ori. Preset selection opens the same effort picker
+and applies only after confirmation. The slug entry also accepts
+`@preset/<slug>`.
+
 Permissions, output mode, memory mode, and language are selected through the
 Telegram UI and stored at their relevant thread or context scope. Output mode
 determines whether tool activity is delivered alongside assistant messages.

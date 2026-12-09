@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         CodexSkill,
         CodexThread,
     )
+    from telecodex.codex.openrouter_presets import OpenRouterPreset
     from telecodex.workspace_files import WorkspaceEntry
 
 
@@ -31,6 +32,11 @@ class ModelPicker:
     openrouter_model_slugs: set[str] = field(default_factory=set)
     pending_openrouter_model_slug: str | None = None
     pending_openrouter_input_message_id: int | None = None
+    pending_openrouter_source: str | None = None
+    pending_openrouter_preset_page: int = 0
+    openrouter_presets: list[OpenRouterPreset] = field(default_factory=list)
+    openrouter_presets_page: int = 0
+    showing_openrouter_presets: bool = False
 
 
 @dataclass

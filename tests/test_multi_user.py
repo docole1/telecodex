@@ -47,6 +47,22 @@ class MultiUserConfigTests(unittest.TestCase):
 
         self.assertFalse(config.codex_openrouter_enabled)
 
+    def test_load_config_reads_management_key_without_exposing_it_in_repr(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            environment = {
+                "TELEGRAM_BOT_TOKEN": "test-token",
+                "TELEGRAM_ALLOWED_USER_IDS": "101",
+                "CODEX_WORKSPACE_ROOT": temp_dir,
+                "CODEX_BIN": "/bin/true",
+                "XDG_STATE_HOME": temp_dir,
+                "OPENROUTER_MANAGEMENT_KEY": "management-test-secret",
+            }
+            with patch("telecodex.config.load_dotenv"), patch.dict("os.environ", environment, clear=True):
+                config = load_config()
+
+        self.assertEqual(config.openrouter_management_key, "management-test-secret")
+        self.assertNotIn("management-test-secret", repr(config))
+
     def test_load_config_requires_ori_when_openrouter_is_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             environment = {

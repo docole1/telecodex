@@ -17,6 +17,7 @@ from aiogram.types import Update
 from telecodex.config import AppConfig, ProxySettings, load_config
 from telecodex.codex.command_prompts import GOAL_CONTINUATION_PROMPT
 from telecodex.codex.rpc import RpcError
+from telecodex.codex.openrouter_presets import OpenRouterPreset
 from telecodex.codex.session import (
     ActiveThreadWriterError,
     CodexChatBusyError,
@@ -443,6 +444,9 @@ class FakeCodex:
         self.closed = False
         self.models: list[CodexModel] = []
         self.openrouter_models: dict[str, CodexModel] = {}
+        self.openrouter_presets: list[OpenRouterPreset] = []
+        self.openrouter_preset_error: Exception | None = None
+        self.openrouter_preset_list_calls = 0
         self.prepared_openrouter_model_calls: list[str] = []
         self.model_provider = "openai"
         self.provider_model_calls: list[tuple[str, str | None, str | None]] = []
@@ -676,6 +680,16 @@ class FakeCodex:
     async def prepare_openrouter_model(self, model_slug: str) -> CodexModel | None:
         self.prepared_openrouter_model_calls.append(model_slug)
         return self.openrouter_models.get(model_slug)
+
+    async def list_openrouter_presets(
+        self,
+        *,
+        force_refresh: bool = False,
+    ) -> list[OpenRouterPreset]:
+        self.openrouter_preset_list_calls += 1
+        if self.openrouter_preset_error is not None:
+            raise self.openrouter_preset_error
+        return list(self.openrouter_presets)
 
     def default_model(self, models: list[CodexModel]) -> str | None:
         return next((model.model for model in models if model.is_default), None)

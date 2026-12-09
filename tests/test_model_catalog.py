@@ -2,21 +2,45 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from telecodex.codex.model_catalog import (
     OpenRouterModelCatalogError,
+    MODEL_CATALOG_SCHEMA_VERSION,
+    _catalog_cache_is_fresh,
     _openrouter_model_alias,
     openrouter_catalog_context_window,
     openrouter_catalog_effective_context_window,
     openrouter_catalog_model,
     openrouter_model_catalog_path,
 )
+from telecodex.codex.openrouter_presets import (
+    OpenRouterPresetDetails,
+    OpenRouterPresetsError,
+)
 
 
 class OpenRouterModelCatalogTests(unittest.IsolatedAsyncioTestCase):
+    def test_old_catalog_schema_is_not_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            catalog_path = Path(temp_dir) / "catalog.json"
+            metadata_path = Path(temp_dir) / "catalog.meta.json"
+            catalog_path.write_text('{"models":[]}', encoding="utf-8")
+            metadata_path.write_text(
+                json.dumps(
+                    {
+                        "catalog_version": MODEL_CATALOG_SCHEMA_VERSION - 1,
+                        "fetched_at": int(time.time()),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertFalse(_catalog_cache_is_fresh(catalog_path, metadata_path))
+
     def _bundled_catalog(self) -> dict[str, object]:
         return {
             "models": [
@@ -102,6 +126,206 @@ class OpenRouterModelCatalogTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(cached_path, catalog_path)
                 fetch.assert_awaited_once()
+
+    async def test_preset_alias_uses_active_model_metadata_and_preset_name(self) -> None:
+        model_slug = "deepseek/deepseek-v4.1-flash-1017"
+        preset_slug = "@preset/codex-harness"
+        preset = OpenRouterPresetDetails(
+            slug="codex-harness",
+            name="Codex Harness",
+            description="DeepSeek with selected providers",
+            version_id="version-7",
+            config={
+                "model": model_slug,
+                "provider": {"only": ["deepseek"]},
+                "reasoning": {"effort": "max", "enabled": True},
+            },
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch(
+                    "telecodex.codex.model_catalog._load_bundled_catalog",
+                    side_effect=lambda _codex: self._bundled_catalog(),
+                ),
+                patch(
+                    "telecodex.codex.model_catalog.get_openrouter_preset",
+                    new=AsyncMock(return_value=preset),
+                ) as get_preset,
+                patch(
+                    "telecodex.codex.model_catalog._fetch_openrouter_models",
+                    new=AsyncMock(
+                        return_value={model_slug: self._deepseek_metadata(model_slug)}
+                    ),
+                ) as fetch_models,
+            ):
+                catalog_path = await openrouter_model_catalog_path(
+                    codex_bin="/nonexistent/codex",
+                    base_url="https://openrouter.ai/api/v1",
+                    model_slug=preset_slug,
+                    cache_dir=Path(temp_dir),
+                    management_key="management-test-secret",
+                )
+                self.assertIsNotNone(catalog_path)
+                catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+                metadata = json.loads(
+                    next(Path(temp_dir).glob("*.meta.json")).read_text(encoding="utf-8")
+                )
+
+        alias = next(model for model in catalog["models"] if model["slug"] == preset_slug)
+        self.assertEqual(alias["display_name"], "Codex Harness")
+        self.assertEqual(alias["description"], "DeepSeek with selected providers")
+        self.assertEqual(alias["context_window"], 1_048_576)
+        self.assertEqual(alias["default_reasoning_level"], "max")
+        self.assertEqual(
+            alias["supported_reasoning_levels"],
+            [
+                {"effort": "max", "description": "Maximum reasoning depth"},
+                {"effort": "high", "description": "Greater reasoning depth"},
+                {"effort": "low", "description": "Lighter reasoning"},
+                {"effort": "none", "description": "Disable reasoning"},
+            ],
+        )
+        self.assertEqual(
+            get_preset.await_args.kwargs["slug"],
+            "codex-harness",
+        )
+        fetch_models.assert_awaited_once_with(
+            "https://openrouter.ai/api/v1",
+            (model_slug,),
+        )
+        self.assertEqual(metadata["preset_versions"], {preset_slug: "version-7"})
+
+    async def test_preset_fallbacks_use_minimum_context_and_shared_efforts(self) -> None:
+        model_slugs = (
+            "deepseek/deepseek-v4.1-flash-1017",
+            "qwen/qwen3-coder",
+        )
+        second_metadata = {
+            "id": model_slugs[1],
+            "name": "Qwen 3 Coder",
+            "context_length": 600_000,
+            "architecture": {"input_modalities": ["text"]},
+            "reasoning": {
+                "supported_efforts": ["high", "low"],
+                "default_effort": "high",
+                "mandatory": False,
+            },
+        }
+        preset = OpenRouterPresetDetails(
+            slug="codex-harness",
+            name="Codex Harness",
+            description=None,
+            version_id="version-8",
+            config={"model": model_slugs[0], "models": list(model_slugs)},
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch(
+                    "telecodex.codex.model_catalog._load_bundled_catalog",
+                    side_effect=lambda _codex: self._bundled_catalog(),
+                ),
+                patch(
+                    "telecodex.codex.model_catalog.get_openrouter_preset",
+                    new=AsyncMock(return_value=preset),
+                ),
+                patch(
+                    "telecodex.codex.model_catalog._fetch_openrouter_models",
+                    new=AsyncMock(
+                        return_value={
+                            model_slugs[0]: self._deepseek_metadata(model_slugs[0]),
+                            model_slugs[1]: second_metadata,
+                        }
+                    ),
+                ),
+            ):
+                catalog_path = await openrouter_model_catalog_path(
+                    codex_bin="/nonexistent/codex",
+                    base_url="https://openrouter.ai/api/v1",
+                    model_slug="@preset/codex-harness",
+                    cache_dir=Path(temp_dir),
+                    management_key="management-test-secret",
+                )
+                self.assertIsNotNone(catalog_path)
+                catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+
+        alias = next(
+            model
+            for model in catalog["models"]
+            if model["slug"] == "@preset/codex-harness"
+        )
+        self.assertEqual(alias["context_window"], 600_000)
+        self.assertEqual(
+            [level["effort"] for level in alias["supported_reasoning_levels"]],
+            ["high", "low"],
+        )
+        self.assertEqual(alias["default_reasoning_level"], "high")
+
+    async def test_new_active_preset_version_invalidates_catalog_cache(self) -> None:
+        model_slug = "deepseek/deepseek-v4.1-flash-1017"
+        preset_details = [
+            OpenRouterPresetDetails(
+                slug="codex-harness",
+                name="Codex Harness",
+                description=None,
+                version_id=version,
+                config={"model": model_slug},
+            )
+            for version in ("version-1", "version-2")
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch(
+                    "telecodex.codex.model_catalog._load_bundled_catalog",
+                    side_effect=lambda _codex: self._bundled_catalog(),
+                ),
+                patch(
+                    "telecodex.codex.model_catalog.get_openrouter_preset",
+                    new=AsyncMock(side_effect=preset_details),
+                ),
+                patch(
+                    "telecodex.codex.model_catalog._fetch_openrouter_models",
+                    new=AsyncMock(
+                        return_value={model_slug: self._deepseek_metadata(model_slug)}
+                    ),
+                ),
+            ):
+                first_path = await openrouter_model_catalog_path(
+                    codex_bin="/nonexistent/codex",
+                    base_url="https://openrouter.ai/api/v1",
+                    model_slug="@preset/codex-harness",
+                    cache_dir=Path(temp_dir),
+                    management_key="management-test-secret",
+                )
+                second_path = await openrouter_model_catalog_path(
+                    codex_bin="/nonexistent/codex",
+                    base_url="https://openrouter.ai/api/v1",
+                    model_slug="@preset/codex-harness",
+                    cache_dir=Path(temp_dir),
+                    management_key="management-test-secret",
+                )
+                first_alias = next(
+                    model
+                    for model in json.loads(first_path.read_text(encoding="utf-8"))["models"]
+                    if model["slug"] == "@preset/codex-harness"
+                )
+                second_alias = next(
+                    model
+                    for model in json.loads(second_path.read_text(encoding="utf-8"))["models"]
+                    if model["slug"] == "@preset/codex-harness"
+                )
+
+        self.assertNotEqual(first_path, second_path)
+        self.assertNotEqual(first_alias["comp_hash"], second_alias["comp_hash"])
+
+    async def test_preset_selection_requires_management_key(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaisesRegex(OpenRouterPresetsError, "OPENROUTER_MANAGEMENT_KEY"):
+                await openrouter_model_catalog_path(
+                    codex_bin="/nonexistent/codex",
+                    base_url="https://openrouter.ai/api/v1",
+                    model_slug="@preset/codex-harness",
+                    cache_dir=Path(temp_dir),
+                )
 
     async def test_known_codex_model_does_not_get_an_openrouter_alias(self) -> None:
         fetch = AsyncMock()

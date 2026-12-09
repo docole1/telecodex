@@ -127,6 +127,7 @@ def build_shell_environment() -> dict[str, str]:
         "ACCESS_TOKEN",
         "CODEX_ACCESS_TOKEN",
         "OPENAI_API_KEY",
+        "OPENROUTER_MANAGEMENT_KEY",
     ):
         env.pop(variable, None)
     return env

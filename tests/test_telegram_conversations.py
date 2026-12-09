@@ -5,6 +5,7 @@ from unittest.mock import patch
 import tempfile
 import unittest
 from telecodex.codex.app_server import OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID
+from telecodex.codex.openrouter_presets import OpenRouterPreset
 from telecodex.codex.session import CodexBackgroundTerminal, CodexModel, CodexRecoverySnapshot, CodexSession
 from telecodex.config import AppConfig
 from telecodex.state import PendingTurnState, RuntimeState, RuntimeStateStore
@@ -694,6 +695,227 @@ class ModelEffortSelectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenRouterModelPickerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preset_picker_paginates_and_commits_after_effort_choice(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=Path(temp_dir),
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=Path(temp_dir) / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            telegram = FakeTelegram()
+            codex = FakeCodex()
+            codex.models = [CodexModel("gpt-6-luna", "GPT-6-Luna", True, (), None)]
+            codex.openrouter_presets = [
+                OpenRouterPreset(f"preset-{index}", f"Preset {index}")
+                for index in range(8)
+            ]
+            codex.openrouter_presets.append(
+                OpenRouterPreset("codex-harness", "Codex Harness")
+            )
+            preset_model = "@preset/codex-harness"
+            codex.openrouter_models[preset_model] = CodexModel(
+                preset_model,
+                "Codex Harness",
+                False,
+                ("high", "low"),
+                "high",
+            )
+            controller = TelegramUserController(config, telegram, object(), 101)  # type: ignore[arg-type]
+            controller.bind_codex(codex)  # type: ignore[arg-type]
+
+            await dispatch_user_update(
+                controller,
+                message_event(1, 1, 101, 101, "private", "/model"),
+            )
+            picker = controller.model_picker
+            assert picker is not None
+            message_id = picker.message_id or 0
+            openrouter_presets_button = next(
+                button
+                for row in telegram.reply_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["callback_data"] == f"m:{picker.token}:q"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(
+                    2,
+                    "openrouter-presets",
+                    101,
+                    101,
+                    message_id,
+                    openrouter_presets_button["callback_data"],
+                ),
+            )
+            self.assertTrue(picker.showing_openrouter_presets)
+            self.assertEqual(codex.openrouter_preset_list_calls, 1)
+            first_page_buttons = [
+                button
+                for row in telegram.edit_markups[-1]["inline_keyboard"]
+                for button in row
+            ]
+            self.assertTrue(any(button["text"] == "Preset 0" for button in first_page_buttons))
+            self.assertFalse(any(button["text"] == "Preset 8" for button in first_page_buttons))
+            next_page = next(
+                button
+                for button in first_page_buttons
+                if button["callback_data"] == f"m:{picker.token}:pp:p:1"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(3, "next-presets", 101, 101, message_id, next_page["callback_data"]),
+            )
+            self.assertEqual(picker.openrouter_presets_page, 1)
+            last_preset_button = next(
+                button
+                for row in telegram.edit_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["callback_data"] == f"m:{picker.token}:pv:8"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(
+                    4,
+                    "choose-preset",
+                    101,
+                    101,
+                    message_id,
+                    last_preset_button["callback_data"],
+                ),
+            )
+
+            self.assertFalse(picker.showing_openrouter_presets)
+            self.assertEqual(picker.pending_openrouter_model_slug, "@preset/codex-harness")
+            self.assertEqual(codex.provider_model_calls, [])
+            self.assertEqual(
+                codex.prepared_openrouter_model_calls,
+                ["@preset/codex-harness"],
+            )
+            self.assertTrue(any("Выбери глубину рассуждений" in edit for _, _, edit in telegram.edits))
+            low_button = next(
+                button
+                for row in telegram.edit_markups[-1]["inline_keyboard"]
+                for button in row
+                if button["text"] == "Низкий (low)"
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(
+                    5,
+                    "select-preset-low",
+                    101,
+                    101,
+                    message_id,
+                    low_button["callback_data"],
+                ),
+            )
+
+            self.assertEqual(
+                codex.provider_model_calls,
+                [(OPENROUTER_PROVIDER_ID, "@preset/codex-harness", "low")],
+            )
+            self.assertEqual(
+                (picker.current_model, picker.current_effort),
+                ("@preset/codex-harness", "low"),
+            )
+            self.assertIsNone(picker.pending_openrouter_model_slug)
+            self.assertIn("Пресет OpenRouter выбран", telegram.messages[-1][1])
+
+    async def test_back_from_preset_effort_returns_to_presets_without_changing_model(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=Path(temp_dir),
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=Path(temp_dir) / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            telegram = FakeTelegram()
+            codex = FakeCodex()
+            codex.models = [CodexModel("gpt-6-luna", "GPT-6-Luna", True, (), None)]
+            codex.state.selected_model = "gpt-6-luna"
+            codex.openrouter_presets = [OpenRouterPreset("codex-harness", "Codex Harness")]
+            codex.openrouter_models["@preset/codex-harness"] = CodexModel(
+                "@preset/codex-harness",
+                "Codex Harness",
+                False,
+                ("high", "low"),
+                "high",
+            )
+            controller = TelegramUserController(config, telegram, object(), 101)  # type: ignore[arg-type]
+            controller.bind_codex(codex)  # type: ignore[arg-type]
+
+            await dispatch_user_update(
+                controller,
+                message_event(1, 1, 101, 101, "private", "/model"),
+            )
+            picker = controller.model_picker
+            assert picker is not None
+            message_id = picker.message_id or 0
+            await dispatch_user_update(
+                controller,
+                callback_event(2, "open-presets", 101, 101, message_id, f"m:{picker.token}:q"),
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(3, "choose-preset", 101, 101, message_id, f"m:{picker.token}:pv:0"),
+            )
+            await dispatch_user_update(
+                controller,
+                callback_event(4, "back-from-effort", 101, 101, message_id, f"m:{picker.token}:b"),
+            )
+
+            self.assertTrue(picker.showing_openrouter_presets)
+            self.assertEqual(picker.current_model, "gpt-6-luna")
+            self.assertEqual(codex.provider_model_calls, [])
+            self.assertIsNone(picker.pending_openrouter_model_slug)
+
+    async def test_preset_list_error_explains_management_key_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = AppConfig(
+                telegram_bot_token="token",
+                telegram_allowed_user_ids=(101,),
+                workspace_root=Path(temp_dir),
+                codex_bin="codex",
+                codex_model=None,
+                network_access=False,
+                approval_policy="on-request",
+                shell_timeout_seconds=60,
+                database_file=Path(temp_dir) / "state.sqlite3",
+                codex_openrouter_enabled=True,
+            )
+            telegram = FakeTelegram()
+            codex = FakeCodex()
+            codex.models = [CodexModel("gpt-6-luna", "GPT-6-Luna", True, (), None)]
+            codex.openrouter_preset_error = RuntimeError("management key missing")
+            controller = TelegramUserController(config, telegram, object(), 101)  # type: ignore[arg-type]
+            controller.bind_codex(codex)  # type: ignore[arg-type]
+
+            await dispatch_user_update(
+                controller,
+                message_event(1, 1, 101, 101, "private", "/model"),
+            )
+            picker = controller.model_picker
+            assert picker is not None
+            await dispatch_user_update(
+                controller,
+                callback_event(2, "open-presets", 101, 101, picker.message_id or 0, f"m:{picker.token}:q"),
+            )
+
+            self.assertIn("OPENROUTER_MANAGEMENT_KEY", telegram.messages[-1][1])
+
     async def test_openrouter_slug_shows_model_levels_and_saves_effort_to_openrouter(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = AppConfig(

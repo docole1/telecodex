@@ -49,6 +49,7 @@ class AppConfig:
     codex_openrouter_enabled: bool = False
     ori_bin: str | None = None
     openrouter_base_url: str | None = None
+    openrouter_management_key: str | None = field(default=None, repr=False)
 
 
 def state_paths_from_env() -> tuple[Path, Path]:
@@ -126,6 +127,9 @@ def load_config() -> AppConfig:
         if codex_openrouter_enabled and ori_bin
         else None
     )
+    openrouter_management_key = (
+        os.environ.get("OPENROUTER_MANAGEMENT_KEY", "").strip() or None
+    )
     mcp_env_vars = _parse_mcp_env_vars(os.environ.get("TELECODEX_MCP_ENV_VARS", ""))
     telegram_proxy = _proxy_settings_from_env("TELEGRAM_PROXY")
     transcription_model = os.environ.get("TELECODEX_TRANSCRIPTION_MODEL", "small").strip()
@@ -174,6 +178,7 @@ def load_config() -> AppConfig:
         codex_openrouter_enabled=codex_openrouter_enabled,
         ori_bin=ori_bin,
         openrouter_base_url=openrouter_base_url,
+        openrouter_management_key=openrouter_management_key,
     )
 
 

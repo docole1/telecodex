@@ -157,6 +157,7 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
                 model_slug=slug,
                 additional_model_slugs=(),
                 cache_dir=workspace / "model_catalogs",
+                management_key=None,
             )
 
     async def test_openrouter_status_uses_current_model_window_over_stale_usage_window(self) -> None:

@@ -189,7 +189,11 @@ class TelegramSettingsController:
             )
             await self.telegram.send_message(
                 incoming.chat_id,
-                self._text("models.label.openrouter_metadata_failed"),
+                self._text(
+                    "models.label.openrouter_preset_metadata_failed"
+                    if model_id.startswith("@preset/")
+                    else "models.label.openrouter_metadata_failed"
+                ),
                 reply_to_message_id=incoming.message_id,
             )
             return True
@@ -206,6 +210,7 @@ class TelegramSettingsController:
             picker.models[existing_index] = model_info
         picker.pending_openrouter_model_slug = model_id
         picker.pending_openrouter_input_message_id = incoming.message_id
+        picker.pending_openrouter_source = "slug"
         picker.effort_model_index = existing_index
         await self._restore_model_picker(incoming.chat_id, picker)
         return True
@@ -1094,8 +1099,105 @@ class TelegramSettingsController:
             return
 
         action = parts[2]
+        if action == "q" and len(parts) == 3 and self._openrouter_enabled:
+            picker.awaiting_openrouter_model = False
+            await self.telegram.answer_callback_query(incoming.callback_id)
+            try:
+                presets = await self._codex().list_openrouter_presets(force_refresh=True)
+            except Exception as exc:
+                self._log_failure(
+                    "Could not list OpenRouter presets",
+                    exc,
+                    event="telegram.models.openrouter_presets_failed",
+                )
+                await self.telegram.send_message(
+                    incoming.chat_id,
+                    self._text("models.label.openrouter_presets_failed"),
+                )
+                return
+            picker.openrouter_presets = presets
+            picker.openrouter_presets_page = 0
+            picker.showing_openrouter_presets = True
+            await self._edit_message(
+                incoming.chat_id,
+                incoming.message_id,
+                self._model_picker_text(picker),
+                self._model_picker_keyboard(picker),
+            )
+            return
+        if action == "pb" and len(parts) == 3 and picker.showing_openrouter_presets:
+            picker.showing_openrouter_presets = False
+            await self.telegram.answer_callback_query(incoming.callback_id)
+            await self._restore_model_picker(incoming.chat_id, picker)
+            return
+        if action == "pp" and len(parts) == 5 and picker.showing_openrouter_presets:
+            try:
+                page = int(parts[4])
+            except ValueError:
+                page = -1
+            page_count = self._openrouter_presets_page_count(picker)
+            if parts[3] != "p" or page < 0 or page >= page_count:
+                await self.telegram.answer_callback_query(
+                    incoming.callback_id,
+                    self._text("models.label.invalid_page"),
+                )
+                return
+            picker.openrouter_presets_page = page
+            await self.telegram.answer_callback_query(incoming.callback_id)
+            await self._restore_model_picker(incoming.chat_id, picker)
+            return
+        if action == "pv" and len(parts) == 4 and picker.showing_openrouter_presets:
+            try:
+                preset_index = int(parts[3])
+            except ValueError:
+                preset_index = -1
+            if preset_index < 0 or preset_index >= len(picker.openrouter_presets):
+                await self.telegram.answer_callback_query(
+                    incoming.callback_id,
+                    self._text("models.label.unknown"),
+                )
+                return
+            preset = picker.openrouter_presets[preset_index]
+            model_id = f"@preset/{preset.slug}"
+            await self.telegram.answer_callback_query(incoming.callback_id)
+            try:
+                model_info = await self._codex().prepare_openrouter_model(model_id)
+                if model_info is None:
+                    raise RuntimeError("OpenRouter returned no usable preset metadata")
+            except Exception as exc:
+                self._log_failure(
+                    "Could not load OpenRouter preset metadata",
+                    exc,
+                    event="telegram.models.openrouter_preset_metadata_failed",
+                    preset=preset.slug,
+                )
+                await self.telegram.send_message(
+                    incoming.chat_id,
+                    self._text("models.label.openrouter_preset_metadata_failed"),
+                )
+                return
+            picker.openrouter_model_slugs.add(model_id)
+            existing_index = next(
+                (index for index, model in enumerate(picker.models) if model.model == model_id),
+                None,
+            )
+            if existing_index is None:
+                picker.models.append(model_info)
+                existing_index = len(picker.models) - 1
+            else:
+                picker.models[existing_index] = model_info
+            picker.pending_openrouter_model_slug = model_id
+            picker.pending_openrouter_input_message_id = None
+            picker.pending_openrouter_source = "preset"
+            picker.pending_openrouter_preset_page = picker.openrouter_presets_page
+            picker.effort_model_index = existing_index
+            picker.showing_openrouter_presets = False
+            await self._restore_model_picker(incoming.chat_id, picker)
+            return
+
         if action == "o" and len(parts) == 3 and self._openrouter_enabled:
             picker.awaiting_openrouter_model = True
+            picker.showing_openrouter_presets = False
             await self.telegram.answer_callback_query(incoming.callback_id)
             await self._edit_message(
                 incoming.chat_id,
@@ -1120,13 +1222,18 @@ class TelegramSettingsController:
             model = picker.models[picker.effort_model_index]
             if action == "b" and len(parts) == 3:
                 pending_slug = picker.pending_openrouter_model_slug
+                pending_source = picker.pending_openrouter_source
                 if pending_slug is not None:
                     if pending_slug != picker.current_model:
                         picker.models = [model for model in picker.models if model.model != pending_slug]
                         picker.openrouter_model_slugs.discard(pending_slug)
                     picker.pending_openrouter_model_slug = None
                     picker.pending_openrouter_input_message_id = None
+                    picker.pending_openrouter_source = None
                 picker.effort_model_index = None
+                if pending_source == "preset":
+                    picker.showing_openrouter_presets = True
+                    picker.openrouter_presets_page = picker.pending_openrouter_preset_page
                 await self.telegram.answer_callback_query(incoming.callback_id)
                 await self._edit_message(
                     incoming.chat_id,
@@ -1153,6 +1260,7 @@ class TelegramSettingsController:
 
             pending_openrouter_selection = picker.pending_openrouter_model_slug == model.model
             pending_input_message_id = picker.pending_openrouter_input_message_id
+            pending_openrouter_source = picker.pending_openrouter_source
             try:
                 provider_id = (
                     OPENROUTER_PROVIDER_ID
@@ -1183,6 +1291,7 @@ class TelegramSettingsController:
             if pending_openrouter_selection:
                 picker.pending_openrouter_model_slug = None
                 picker.pending_openrouter_input_message_id = None
+                picker.pending_openrouter_source = None
             await self.telegram.answer_callback_query(
                 incoming.callback_id,
                 self._text("models.label.selection_saved"),
@@ -1193,11 +1302,16 @@ class TelegramSettingsController:
                 self._model_picker_text(picker),
                 self._model_picker_keyboard(picker),
             )
-            if pending_openrouter_selection:
+            if pending_openrouter_selection and pending_openrouter_source == "slug":
                 await self.telegram.send_message(
                     incoming.chat_id,
                     self._text("models.label.openrouter_selection_saved", model=model.model),
                     reply_to_message_id=pending_input_message_id,
+                )
+            elif pending_openrouter_selection and pending_openrouter_source == "preset":
+                await self.telegram.send_message(
+                    incoming.chat_id,
+                    self._text("models.label.openrouter_preset_selection_saved", preset=model.model),
                 )
             return
 
@@ -1316,11 +1430,22 @@ class TelegramSettingsController:
     def _model_page_count(picker: ModelPicker) -> int:
         return max(1, (len(picker.models) + 7) // 8)
 
+    @staticmethod
+    def _openrouter_presets_page_count(picker: ModelPicker) -> int:
+        return max(1, (len(picker.openrouter_presets) + 7) // 8)
+
 
     def _model_picker_text(self, picker: ModelPicker) -> str:
         codex = self._codex()
         if picker.awaiting_openrouter_model:
             message = self._text("models.label.openrouter_slug_prompt")
+            if codex.state.thread_id:
+                message += "\n" + self._text("models.values.provider_fork_notice")
+            return message
+        if picker.showing_openrouter_presets:
+            if not picker.openrouter_presets:
+                return self._text("models.label.openrouter_presets_empty")
+            message = self._text("models.label.openrouter_presets_prompt")
             if codex.state.thread_id:
                 message += "\n" + self._text("models.values.provider_fork_notice")
             return message
@@ -1376,6 +1501,45 @@ class TelegramSettingsController:
                     {"text": self._text("common.buttons.back"), "callback_data": f"m:{picker.token}:x"}
                 ]]
             }
+        if picker.showing_openrouter_presets:
+            rows: list[list[dict[str, str]]] = []
+            start = picker.openrouter_presets_page * 8
+            end = min(start + 8, len(picker.openrouter_presets))
+            preset_buttons = []
+            for preset_index in range(start, end):
+                preset = picker.openrouter_presets[preset_index]
+                preset_model = f"@preset/{preset.slug}"
+                label = self._selected_button_label(
+                    truncate(preset.name, INLINE_BUTTON_TEXT_LIMIT - 4),
+                    preset_model == picker.current_model,
+                )
+                preset_buttons.append(
+                    {"text": label, "callback_data": f"m:{picker.token}:pv:{preset_index}"}
+                )
+            rows.extend(two_column_rows(preset_buttons, 0))
+            rows.append(
+                [{
+                    "text": self._text("models.buttons.openrouter_presets_back"),
+                    "callback_data": f"m:{picker.token}:pb",
+                }]
+            )
+            page_count = self._openrouter_presets_page_count(picker)
+            if page_count > 1:
+                rows.append(
+                    navigation_row(
+                        picker.openrouter_presets_page,
+                        page_count,
+                        self.texts.system("buttons.pager.previous"),
+                        self.texts.system(
+                            "buttons.pager.page",
+                            current="{current}",
+                            total="{total}",
+                        ),
+                        self.texts.system("buttons.pager.next"),
+                        f"m:{picker.token}:pp",
+                    )
+                )
+            return {"inline_keyboard": rows}
         selected_model = picker.current_model
         if picker.effort_model_index is not None:
             model = picker.models[picker.effort_model_index]
@@ -1437,6 +1601,16 @@ class TelegramSettingsController:
                 getattr(self._codex(), "model_provider", OPENAI_PROVIDER_ID) == OPENROUTER_PROVIDER_ID,
             )
             rows.append([{"text": label, "callback_data": f"m:{picker.token}:o"}])
+            presets_label = self._selected_button_label(
+                self._text("models.buttons.openrouter_presets"),
+                bool(
+                    getattr(self._codex(), "model_provider", OPENAI_PROVIDER_ID)
+                    == OPENROUTER_PROVIDER_ID
+                    and selected_model
+                    and selected_model.startswith("@preset/")
+                ),
+            )
+            rows.append([{"text": presets_label, "callback_data": f"m:{picker.token}:q"}])
         page_count = self._model_page_count(picker)
         if page_count > 1:
             rows.append(

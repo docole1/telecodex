@@ -15,10 +15,14 @@ from typing import Any
 
 import aiohttp
 
+from telecodex.codex.openrouter_presets import (
+    OpenRouterPresetsError,
+    get_openrouter_preset,
+)
 from telecodex.codex.types import CodexModel
 
 MODEL_CATALOG_CACHE_SECONDS = 60 * 60
-MODEL_CATALOG_SCHEMA_VERSION = 2
+MODEL_CATALOG_SCHEMA_VERSION = 4
 _BASE_MODEL_SLUG = "gpt-6-luna"
 _MISSING = object()
 _GATEWAY_REASONING_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
@@ -44,6 +48,7 @@ async def openrouter_model_catalog_path(
     model_slug: str,
     additional_model_slugs: tuple[str, ...] = (),
     cache_dir: Path,
+    management_key: str | None = None,
 ) -> Path | None:
     """Return a Codex catalog containing aliases for the selected OpenRouter models."""
     slugs = tuple(dict.fromkeys(
@@ -54,6 +59,26 @@ async def openrouter_model_catalog_path(
     if not slugs:
         raise OpenRouterModelCatalogError("OpenRouter returned an empty model slug")
 
+    preset_slugs = tuple(slug for slug in slugs if slug.startswith("@preset/"))
+    if preset_slugs and not management_key:
+        raise OpenRouterPresetsError(
+            "Set OPENROUTER_MANAGEMENT_KEY with Presets read access to use OpenRouter presets"
+        )
+    preset_details_by_slug = {}
+    if preset_slugs:
+        assert management_key is not None
+        preset_results = await asyncio.gather(
+            *(
+                get_openrouter_preset(
+                    base_url=base_url,
+                    management_key=management_key,
+                    slug=slug.removeprefix("@preset/"),
+                )
+                for slug in preset_slugs
+            )
+        )
+        preset_details_by_slug = dict(zip(preset_slugs, preset_results, strict=True))
+
     cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     cache_dir.chmod(0o700)
     executable = Path(codex_bin).expanduser().resolve()
@@ -62,7 +87,13 @@ async def openrouter_model_catalog_path(
         executable_fingerprint = f"{executable}:{executable_stat.st_size}:{executable_stat.st_mtime_ns}"
     except OSError:
         executable_fingerprint = str(executable)
-    key_material = "\0".join((base_url.rstrip("/"), executable_fingerprint, *sorted(slugs)))
+    preset_versions = [
+        f"{slug}:{details.version_id}"
+        for slug, details in sorted(preset_details_by_slug.items())
+    ]
+    key_material = "\0".join(
+        (base_url.rstrip("/"), executable_fingerprint, *sorted(slugs), *preset_versions)
+    )
     key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:24]
     catalog_path = cache_dir / f"openrouter-{key}.json"
     metadata_path = cache_dir / f"openrouter-{key}.meta.json"
@@ -78,13 +109,78 @@ async def openrouter_model_catalog_path(
         for model in catalog_models
         if isinstance(model, dict) and isinstance(model.get("slug"), str)
     }
-    unknown_slugs = tuple(slug for slug in slugs if slug not in known_slugs)
+    unknown_slugs = tuple(
+        slug
+        for slug in slugs
+        if slug.startswith("@preset/") or slug not in known_slugs
+    )
     if not unknown_slugs:
         return None
 
-    metadata_by_slug = await _fetch_openrouter_models(base_url, unknown_slugs)
+    model_ids_by_preset = {
+        slug: _preset_model_ids(details.config, slug)
+        for slug, details in preset_details_by_slug.items()
+    }
+    requested_model_ids = tuple(
+        dict.fromkeys(
+            [
+                slug for slug in unknown_slugs if not slug.startswith("@preset/")
+            ]
+            + [
+                model_id
+                for model_ids in model_ids_by_preset.values()
+                for model_id in model_ids
+            ]
+        )
+    )
+    metadata_by_slug = await _fetch_openrouter_models(base_url, requested_model_ids)
     aliases: list[dict[str, Any]] = []
     for slug in unknown_slugs:
+        if slug.startswith("@preset/"):
+            details = preset_details_by_slug[slug]
+            model_metadata = [
+                metadata_by_slug.get(model_id)
+                for model_id in model_ids_by_preset[slug]
+            ]
+            if any(metadata is None for metadata in model_metadata):
+                missing = [
+                    model_id
+                    for model_id, metadata in zip(
+                        model_ids_by_preset[slug],
+                        model_metadata,
+                        strict=True,
+                    )
+                    if metadata is None
+                ]
+                raise OpenRouterModelCatalogError(
+                    f"OpenRouter does not list preset model(s): {', '.join(missing)}"
+                )
+            concrete_metadata = [metadata for metadata in model_metadata if metadata is not None]
+            context_windows = [
+                _positive_int(metadata.get("context_length"))
+                for metadata in concrete_metadata
+            ]
+            if any(context_window is None for context_window in context_windows):
+                raise OpenRouterModelCatalogError(
+                    f"OpenRouter did not report context length for preset {slug}"
+                )
+            context_window = min(
+                context_window
+                for context_window in context_windows
+                if context_window is not None
+            )
+            metadata = _combine_preset_model_metadata(concrete_metadata)
+            alias = _openrouter_model_alias(catalog, metadata, slug, context_window)
+            alias["display_name"] = details.name
+            if details.description:
+                alias["description"] = details.description
+            _apply_preset_reasoning(alias, details.config)
+            alias["comp_hash"] = hashlib.sha256(
+                f"openrouter:{slug}:{details.version_id}:{context_window}".encode("utf-8")
+            ).hexdigest()[:16]
+            aliases.append(alias)
+            continue
+
         metadata = metadata_by_slug.get(slug)
         if metadata is None:
             raise OpenRouterModelCatalogError(
@@ -110,6 +206,10 @@ async def openrouter_model_catalog_path(
         {
             "catalog_version": MODEL_CATALOG_SCHEMA_VERSION,
             "model_slugs": list(slugs),
+            "preset_versions": {
+                slug: details.version_id
+                for slug, details in preset_details_by_slug.items()
+            },
             "fetched_at": int(time.time()),
             "context_windows": {
                 alias["slug"]: alias["context_window"] for alias in aliases
@@ -117,6 +217,136 @@ async def openrouter_model_catalog_path(
         },
     )
     return catalog_path
+
+
+def _preset_model_ids(config: dict[str, Any], preset_slug: str) -> tuple[str, ...]:
+    candidates: list[Any] = []
+    for value in (config.get("model"), config.get("models")):
+        if isinstance(value, str):
+            candidates.append(value)
+        elif isinstance(value, list):
+            candidates.extend(value)
+    model_ids = tuple(
+        dict.fromkeys(
+            value.strip()
+            for value in candidates
+            if isinstance(value, str) and value.strip()
+        )
+    )
+    if not model_ids:
+        raise OpenRouterModelCatalogError(
+            f"Preset {preset_slug} does not name a model"
+        )
+    return model_ids
+
+
+def _combine_preset_model_metadata(metadata: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build conservative shared metadata for a preset with fallback models."""
+    combined = copy.deepcopy(metadata[0])
+    if len(metadata) == 1:
+        return combined
+    reasoning = [
+        item.get("reasoning") if isinstance(item.get("reasoning"), dict) else {}
+        for item in metadata
+    ]
+    effort_sets: list[set[str]] = []
+    for item in reasoning:
+        supported = item.get("supported_efforts", _MISSING)
+        if supported is None:
+            effort_sets.append(set(_GATEWAY_REASONING_EFFORTS))
+        elif isinstance(supported, list):
+            effort_sets.append(
+                {
+                    effort.strip()
+                    for effort in supported
+                    if isinstance(effort, str) and effort.strip()
+                }
+            )
+        else:
+            effort_sets.append(set())
+    shared_efforts = set.intersection(*effort_sets) if effort_sets else set()
+    mandatory = any(item.get("mandatory") is True for item in reasoning)
+    if mandatory:
+        shared_efforts.discard("none")
+    first_order = [
+        effort.strip()
+        for effort in reasoning[0].get("supported_efforts", ())
+        if isinstance(effort, str) and effort.strip()
+    ] if isinstance(reasoning[0].get("supported_efforts"), list) else list(_GATEWAY_REASONING_EFFORTS)
+    defaults = [
+        item.get("default_effort")
+        if isinstance(item.get("default_effort"), str)
+        else None
+        for item in reasoning
+    ]
+    default_effort = (
+        defaults[0]
+        if defaults
+        and defaults[0] is not None
+        and all(value == defaults[0] for value in defaults)
+        and defaults[0] in shared_efforts
+        else None
+    )
+    combined["reasoning"] = {
+        "supported_efforts": [
+            effort for effort in first_order if effort in shared_efforts
+        ],
+        "default_effort": default_effort,
+        "mandatory": mandatory,
+    }
+    modality_lists = []
+    for item in metadata:
+        architecture = item.get("architecture")
+        modality_lists.append(
+            architecture.get("input_modalities")
+            if isinstance(architecture, dict)
+            else None
+        )
+    if all(isinstance(modalities, list) for modalities in modality_lists):
+        common_modalities = set.intersection(
+            *(
+                {
+                    modality
+                    for modality in modalities
+                    if isinstance(modality, str)
+                }
+                for modalities in modality_lists
+                if isinstance(modalities, list)
+            )
+        )
+        ordered_modalities = [
+            modality
+            for modality in modality_lists[0]
+            if isinstance(modality, str) and modality in common_modalities
+        ]
+        combined["architecture"] = {
+            "input_modalities": ordered_modalities or ["text"]
+        }
+    else:
+        combined["architecture"] = {"input_modalities": ["text"]}
+    return combined
+
+
+def _apply_preset_reasoning(alias: dict[str, Any], config: dict[str, Any]) -> None:
+    preset_reasoning = config.get("reasoning")
+    if not isinstance(preset_reasoning, dict):
+        return
+    configured_effort = preset_reasoning.get("effort")
+    if preset_reasoning.get("enabled") is False:
+        configured_effort = "none"
+    if not isinstance(configured_effort, str) or not configured_effort:
+        return
+    levels = alias.get("supported_reasoning_levels")
+    supported_efforts = {
+        level["effort"]
+        for level in levels
+        if isinstance(level, dict) and isinstance(level.get("effort"), str)
+    } if isinstance(levels, list) else set()
+    if supported_efforts and configured_effort not in supported_efforts:
+        return
+    if configured_effort == "none" and supported_efforts and "none" not in supported_efforts:
+        return
+    alias["default_reasoning_level"] = configured_effort
 
 
 def _catalog_cache_is_fresh(catalog_path: Path, metadata_path: Path) -> bool:

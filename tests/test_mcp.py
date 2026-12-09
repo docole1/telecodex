@@ -168,6 +168,13 @@ class McpConfigTests(unittest.TestCase):
             "TELEGRAM_BOT_TOKEN",
             build_app_server_environment(source | {"TELEGRAM_BOT_TOKEN": "telegram-secret"}, ("TELEGRAM_BOT_TOKEN",)),
         )
+        self.assertNotIn(
+            "OPENROUTER_MANAGEMENT_KEY",
+            build_app_server_environment(
+                source | {"OPENROUTER_MANAGEMENT_KEY": "management-secret"},
+                ("OPENROUTER_MANAGEMENT_KEY",),
+            ),
+        )
 
     def test_env_allowlist_parser_validates_names_and_deduplicates(self) -> None:
         self.assertEqual(_parse_mcp_env_vars("MCP_TOKEN, OTHER_KEY, MCP_TOKEN"), ("MCP_TOKEN", "OTHER_KEY"))
@@ -176,6 +183,8 @@ class McpConfigTests(unittest.TestCase):
                 _parse_mcp_env_vars(value)
         with self.assertRaisesRegex(ValueError, "cannot include"):
             _parse_mcp_env_vars("TELEGRAM_BOT_TOKEN")
+        with self.assertRaisesRegex(ValueError, "cannot include"):
+            _parse_mcp_env_vars("OPENROUTER_MANAGEMENT_KEY")
 
     def test_load_config_exposes_only_the_mcp_env_name_allowlist(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
