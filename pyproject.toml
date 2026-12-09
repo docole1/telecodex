@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telecodex"
-version = "1.4.0"
+version = "1.4.1"
 description = "A self-hosted Telegram interface for Codex"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
