@@ -970,6 +970,30 @@ class CodexSession:
         catalog_path = getattr(self.app_server, "model_catalog_json_path", None)
         return openrouter_catalog_model(catalog_path, model_slug)
 
+    async def prepare_openrouter_model(self, model_slug: str) -> CodexModel | None:
+        """Load a slug's metadata without changing the current provider or thread."""
+        selected_slug = model_slug.strip()
+        if not selected_slug:
+            return None
+        model_slugs = {
+            selected_slug,
+            *self._openrouter_catalog_models,
+            *(
+                slug.strip()
+                for slug in (self.settings_manager.thread_model, self.state.selected_model)
+                if isinstance(slug, str) and slug.strip()
+            ),
+        }
+        ordered_slugs = tuple(sorted(model_slugs))
+        catalog_path = await openrouter_model_catalog_path(
+            codex_bin=self.config.codex_bin,
+            base_url=self.config.openrouter_base_url or "https://openrouter.ai/api/v1",
+            model_slug=ordered_slugs[0],
+            additional_model_slugs=ordered_slugs[1:],
+            cache_dir=self.config.database_file.parent / "model_catalogs",
+        )
+        return openrouter_catalog_model(catalog_path, selected_slug)
+
     async def refresh_thread_provider(self) -> None:
         thread_id = self.state.thread_id
         if not thread_id:

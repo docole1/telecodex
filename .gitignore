@@ -1,7 +1,6 @@
 .env
 .telecodex/
 plans/
-/docs/
 userbot_tester/
 .venv/
 __pycache__/

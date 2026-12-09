@@ -443,6 +443,7 @@ class FakeCodex:
         self.closed = False
         self.models: list[CodexModel] = []
         self.openrouter_models: dict[str, CodexModel] = {}
+        self.prepared_openrouter_model_calls: list[str] = []
         self.model_provider = "openai"
         self.provider_model_calls: list[tuple[str, str | None, str | None]] = []
         self.thread_model: str | None = None
@@ -670,6 +671,10 @@ class FakeCodex:
         return self.models
 
     def openrouter_model_info(self, model_slug: str) -> CodexModel | None:
+        return self.openrouter_models.get(model_slug)
+
+    async def prepare_openrouter_model(self, model_slug: str) -> CodexModel | None:
+        self.prepared_openrouter_model_calls.append(model_slug)
         return self.openrouter_models.get(model_slug)
 
     def default_model(self, models: list[CodexModel]) -> str | None:

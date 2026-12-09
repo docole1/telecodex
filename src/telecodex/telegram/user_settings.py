@@ -174,48 +174,40 @@ class TelegramSettingsController:
             return True
         codex = self._codex()
         try:
-            await codex.select_model_for_provider(
-                OPENROUTER_PROVIDER_ID,
-                model_id,
-                None,
-            )
+            model_info_reader = getattr(codex, "prepare_openrouter_model", None)
+            if not callable(model_info_reader):
+                raise RuntimeError("OpenRouter model metadata loading is unavailable")
+            model_info = await model_info_reader(model_id)
+            if model_info is None:
+                raise RuntimeError("OpenRouter returned no usable metadata for this model")
         except Exception as exc:
             self._log_failure(
-                "Could not select an OpenRouter model",
+                "Could not load metadata for an OpenRouter model",
                 exc,
-                event="telegram.models.openrouter_select_failed",
+                event="telegram.models.openrouter_metadata_failed",
                 model=model_id,
             )
             await self.telegram.send_message(
                 incoming.chat_id,
-                self._text("models.label.openrouter_selection_failed"),
+                self._text("models.label.openrouter_metadata_failed"),
                 reply_to_message_id=incoming.message_id,
             )
             return True
-        picker.current_model = model_id
-        picker.current_effort = None
         picker.awaiting_openrouter_model = False
         picker.openrouter_model_slugs.add(model_id)
-        model_info_reader = getattr(codex, "openrouter_model_info", None)
-        model_info = model_info_reader(model_id) if callable(model_info_reader) else None
-        if model_info is not None:
-            existing_index = next(
-                (index for index, model in enumerate(picker.models) if model.model == model_id),
-                None,
-            )
-            if existing_index is None:
-                picker.models.append(model_info)
-                existing_index = len(picker.models) - 1
-            else:
-                picker.models[existing_index] = model_info
-            if model_info.supported_reasoning_efforts or model_info.default_reasoning_effort:
-                picker.effort_model_index = existing_index
-        await self._restore_model_picker(incoming.chat_id, picker)
-        await self.telegram.send_message(
-            incoming.chat_id,
-            self._text("models.label.openrouter_selection_saved", model=model_id),
-            reply_to_message_id=incoming.message_id,
+        existing_index = next(
+            (index for index, model in enumerate(picker.models) if model.model == model_id),
+            None,
         )
+        if existing_index is None:
+            picker.models.append(model_info)
+            existing_index = len(picker.models) - 1
+        else:
+            picker.models[existing_index] = model_info
+        picker.pending_openrouter_model_slug = model_id
+        picker.pending_openrouter_input_message_id = incoming.message_id
+        picker.effort_model_index = existing_index
+        await self._restore_model_picker(incoming.chat_id, picker)
         return True
 
     async def _restore_model_picker(self, chat_id: int, picker: ModelPicker) -> None:
@@ -1127,6 +1119,13 @@ class TelegramSettingsController:
         if picker.effort_model_index is not None:
             model = picker.models[picker.effort_model_index]
             if action == "b" and len(parts) == 3:
+                pending_slug = picker.pending_openrouter_model_slug
+                if pending_slug is not None:
+                    if pending_slug != picker.current_model:
+                        picker.models = [model for model in picker.models if model.model != pending_slug]
+                        picker.openrouter_model_slugs.discard(pending_slug)
+                    picker.pending_openrouter_model_slug = None
+                    picker.pending_openrouter_input_message_id = None
                 picker.effort_model_index = None
                 await self.telegram.answer_callback_query(incoming.callback_id)
                 await self._edit_message(
@@ -1152,6 +1151,8 @@ class TelegramSettingsController:
                 await self.telegram.answer_callback_query(incoming.callback_id, self._text("common.label.stale_button"))
                 return
 
+            pending_openrouter_selection = picker.pending_openrouter_model_slug == model.model
+            pending_input_message_id = picker.pending_openrouter_input_message_id
             try:
                 provider_id = (
                     OPENROUTER_PROVIDER_ID
@@ -1179,6 +1180,9 @@ class TelegramSettingsController:
             picker.current_model = model.model
             picker.current_effort = effort
             picker.effort_model_index = None
+            if pending_openrouter_selection:
+                picker.pending_openrouter_model_slug = None
+                picker.pending_openrouter_input_message_id = None
             await self.telegram.answer_callback_query(
                 incoming.callback_id,
                 self._text("models.label.selection_saved"),
@@ -1189,6 +1193,12 @@ class TelegramSettingsController:
                 self._model_picker_text(picker),
                 self._model_picker_keyboard(picker),
             )
+            if pending_openrouter_selection:
+                await self.telegram.send_message(
+                    incoming.chat_id,
+                    self._text("models.label.openrouter_selection_saved", model=model.model),
+                    reply_to_message_id=pending_input_message_id,
+                )
             return
 
         if action == "i" and len(parts) == 3:
@@ -1372,7 +1382,11 @@ class TelegramSettingsController:
             rows: list[list[dict[str, str]]] = []
             default_effort = model.default_reasoning_effort
             current_effort = picker.current_effort if selected_model == model.model else None
-            if default_effort or model.supported_reasoning_efforts:
+            if (
+                default_effort
+                or model.supported_reasoning_efforts
+                or picker.pending_openrouter_model_slug == model.model
+            ):
                 default_label = (
                     self._text(
                         "models.buttons.default_effort",

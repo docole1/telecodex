@@ -271,6 +271,7 @@
       "openrouter_slug_prompt": "Отправь slug модели в формате <code>провайдер/модель</code>.\nЗапросы через OpenRouter оплачиваются отдельно от ChatGPT.",
       "openrouter_slug_text_only": "Отправь slug текстом, без файла или другого вложения.",
       "openrouter_slug_invalid": "Неверный формат slug. Используй формат <code>провайдер/модель</code>.",
+      "openrouter_metadata_failed": "Не удалось загрузить метаданные этой модели OpenRouter. Проверь slug и попробуй снова.",
       "openrouter_selection_failed": "Не удалось переключить диалог на эту модель OpenRouter.",
       "openrouter_selection_saved": "Модель OpenRouter выбрана: <code>{model}</code>"
     },

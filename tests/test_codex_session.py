@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from telecodex.codex.command_prompts import GOAL_CONTINUATION_PROMPT
 from telecodex.codex.rpc import RpcError
-from telecodex.codex.session import ActiveThreadWriterError, CodexChatBusyError, CodexGoal, CodexSession, GoalNotFoundError, GoalUnavailableError
+from telecodex.codex.session import ActiveThreadWriterError, CodexChatBusyError, CodexGoal, CodexModel, CodexSession, GoalNotFoundError, GoalUnavailableError
 from telecodex.codex.app_server import OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID
 from telecodex.config import AppConfig
 from telecodex.state import NewChatDefaults, PendingTurnState, RuntimeState, RuntimeStateStore, ThreadRuntimeState
@@ -116,6 +116,48 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app_server.start_calls, 1)
             build_catalog.assert_awaited_once()
             read_context_window.assert_called_once_with(catalog_path, slug)
+
+    async def test_preparing_openrouter_slug_does_not_change_active_model_or_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, app_server, _store = self._build_session(
+                workspace,
+                None,
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            slug = "deepseek/deepseek-v4.1-flash-1017"
+            catalog_path = workspace / "model-catalog.json"
+            expected_model = CodexModel(
+                slug,
+                "DeepSeek V4.1 Flash 1017",
+                False,
+                ("max", "high", "low", "none"),
+                "high",
+            )
+            with (
+                patch(
+                    "telecodex.codex.session.openrouter_model_catalog_path",
+                    new=AsyncMock(return_value=catalog_path),
+                ) as build_catalog,
+                patch(
+                    "telecodex.codex.session.openrouter_catalog_model",
+                    return_value=expected_model,
+                ),
+            ):
+                model = await session.prepare_openrouter_model(slug)
+
+            self.assertEqual(model, expected_model)
+            self.assertEqual(session.model_provider, OPENAI_PROVIDER_ID)
+            self.assertIsNone(session.state.thread_id)
+            self.assertIsNone(session.state.selected_model)
+            build_catalog.assert_awaited_once_with(
+                codex_bin="codex",
+                base_url="https://openrouter.ai/api/v1",
+                model_slug=slug,
+                additional_model_slugs=(),
+                cache_dir=workspace / "model_catalogs",
+            )
 
     async def test_openrouter_status_uses_current_model_window_over_stale_usage_window(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

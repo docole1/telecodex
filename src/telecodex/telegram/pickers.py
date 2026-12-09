@@ -29,6 +29,8 @@ class ModelPicker:
     effort_model_index: int | None = None
     awaiting_openrouter_model: bool = False
     openrouter_model_slugs: set[str] = field(default_factory=set)
+    pending_openrouter_model_slug: str | None = None
+    pending_openrouter_input_message_id: int | None = None
 
 
 @dataclass
