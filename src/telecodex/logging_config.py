@@ -48,6 +48,8 @@ _SAFE_FIELDS = frozenset(
         "command_name",
         "item_count",
         "item_hash",
+        "context_tokens",
+        "model_context_window",
         "attachment_count",
         "attachment_kinds",
         "context_kind",

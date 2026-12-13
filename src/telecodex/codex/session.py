@@ -84,6 +84,7 @@ logger = logging.getLogger(__name__)
 GOAL_TURN_START_TIMEOUT_SECONDS = 1.0
 TURN_COMPLETION_WAIT_SECONDS = 30
 MANUAL_COMPACTION_IDLE_POLL_SECONDS = 2.0
+OPENROUTER_CATALOG_REFRESH_SECONDS = 60.0
 
 
 def _is_active_thread_writer_error(error: BaseException) -> bool:
@@ -149,6 +150,8 @@ class CodexSession:
         self._manual_compaction_started_at: float | None = None
         self._manual_compaction_requested = False
         self._openrouter_catalog_models: set[str] = set()
+        self._openrouter_catalog_checked_at = 0.0
+        self._openrouter_catalog_active_model: str | None = None
         self._openrouter_presets_cache: tuple[OpenRouterPreset, ...] | None = None
         self._openrouter_presets_cached_at = 0.0
         self._manual_compaction_barrier_future: asyncio.Future[None] | None = None
@@ -1167,6 +1170,7 @@ class CodexSession:
                 self.settings_manager.thread_model,
                 self.state.selected_model,
                 model,
+                force_refresh=True,
             )
             await self.settings_manager.select_model(model, effort)
         except Exception:
@@ -3822,6 +3826,7 @@ class CodexSession:
         self,
         provider_id: str,
         *model_slugs: str | None,
+        force_refresh: bool = False,
     ) -> bool:
         """Load known metadata for custom OpenRouter slugs in this app-server only."""
         if not hasattr(self.app_server, "model_catalog_json_path"):
@@ -3855,6 +3860,25 @@ class CodexSession:
                     }
                 )
             )
+            pending = self.state.pending_turn
+            protected_turn = self.is_busy or (
+                pending is not None and pending.phase in {"starting", "running"}
+            )
+            # A catalog update restarts the server. Never do that while a turn
+            # or compaction is active, even if a preset changes externally.
+            if self.app_server.is_running and protected_turn:
+                if force_refresh:
+                    raise CodexChatBusyError("The Codex chat is busy")
+                return False
+            if (
+                not force_refresh
+                and self.app_server.is_running
+                and getattr(self.app_server, "model_catalog_json_path", None) is not None
+                and tuple(getattr(self.app_server, "model_catalog_model_slugs", ())) == target_models
+                and self._openrouter_catalog_active_model == active_model_slug
+                and monotonic() - self._openrouter_catalog_checked_at < OPENROUTER_CATALOG_REFRESH_SECONDS
+            ):
+                return False
             target_path = None
             if target_models:
                 try:
@@ -3897,15 +3921,28 @@ class CodexSession:
             and current_context_window == target_context_window
         ):
             self._openrouter_catalog_models = set(target_models)
+            if provider_id == OPENROUTER_PROVIDER_ID:
+                self._openrouter_catalog_checked_at = monotonic()
+                self._openrouter_catalog_active_model = active_model_slug
             return False
 
         was_running = self.app_server.is_running
+        pending = self.state.pending_turn
+        if was_running and (
+            self.is_busy or (pending is not None and pending.phase in {"starting", "running"})
+        ):
+            if force_refresh:
+                raise CodexChatBusyError("The Codex chat is busy")
+            return False
         if was_running:
             await self.app_server.stop()
         self.app_server.model_catalog_json_path = target_path
         self.app_server.model_catalog_model_slugs = target_models
         self.app_server.model_context_window_override = target_context_window
         self._openrouter_catalog_models = set(target_models)
+        if provider_id == OPENROUTER_PROVIDER_ID:
+            self._openrouter_catalog_checked_at = monotonic()
+            self._openrouter_catalog_active_model = active_model_slug
         self._loaded_thread_id = None
         if was_running:
             await self.app_server.start()
@@ -4386,6 +4423,44 @@ class CodexSession:
             return await self.on_prompt(method, params)
         raise RuntimeError(f"Unsupported Codex app-server request: {method}")
 
+    def _accept_compaction_event(
+        self, params: dict[str, Any], item: dict[str, Any], stage: str,
+    ) -> bool:
+        event_thread_id = params.get("threadId")
+        pending = self.state.pending_turn
+        target_thread_id = pending.thread_id if pending else self.state.thread_id
+        other_thread = (
+            isinstance(event_thread_id, str)
+            and bool(target_thread_id)
+            and event_thread_id != target_thread_id
+        )
+        event_turn_id = params.get("turnId")
+        item_id = item.get("id")
+        usage: dict[str, Any] = {}
+        if not other_thread and target_thread_id:
+            usage = self.state_store.load_thread(target_thread_id).token_usage or {}
+        logger.info(
+            "Codex context compaction event",
+            extra={
+                "event": "codex.compaction.item",
+                "stage": stage,
+                "outcome": "other_thread" if other_thread else "accepted",
+                "operation": (
+                    "other_thread" if other_thread else
+                    "manual" if self._manual_compaction_future is not None else "automatic"
+                ),
+                "thread_hash": log_identifier(event_thread_id, namespace="codex-thread")
+                if isinstance(event_thread_id, str) else None,
+                "turn_hash": log_identifier(event_turn_id, namespace="codex-turn")
+                if isinstance(event_turn_id, str) else None,
+                "item_hash": log_identifier(item_id, namespace="codex-item")
+                if isinstance(item_id, str) else None,
+                "context_tokens": usage.get("context_tokens"),
+                "model_context_window": usage.get("model_context_window"),
+            },
+        )
+        return not other_thread
+
     def _on_event(self, message: dict[str, Any]) -> None:
         self._last_event_at = monotonic()
         method = message.get("method")
@@ -4567,6 +4642,8 @@ class CodexSession:
                 return
             item_type = item.get("type")
             if item_type == "contextCompaction":
+                if not self._accept_compaction_event(params, item, "started"):
+                    return
                 self._schedule_status("status.label.compaction_started")
             elif item_type == "commandExecution":
                 item_id = item.get("id")
@@ -4638,6 +4715,8 @@ class CodexSession:
             item = params.get("item", {})
             if isinstance(item, dict):
                 if item.get("type") == "contextCompaction":
+                    if not self._accept_compaction_event(params, item, "completed"):
+                        return
                     if self._manual_compaction_future is not None:
                         self._manual_compaction_item_completed = True
                         text_key = "status.label.manual_compaction_completed"

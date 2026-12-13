@@ -40,6 +40,9 @@ Telegram modules.
   logged.
 - App-server events can include nested turns; completion is correlated through
   `rootTurnId` where needed.
+- Context-compaction notifications are shown only for the selected thread;
+  compactions in child threads are excluded. The log records hashed event
+  identifiers and the latest reported token count at each lifecycle event.
 
 ## Model providers and context windows
 
@@ -70,6 +73,10 @@ fallback models. When the preset sets `reasoning.effort`, the picker uses that
 as its default. OpenRouter aliases use direct local Codex tools rather than the
 bundled model's Code Mode or multi-agent routing. Catalog cache entries include
 the active preset version id.
+An active session checks the preset catalog at most once per minute while
+idle. An explicit model selection refreshes it immediately. Catalog changes
+are deferred until the current turn or manual compaction finishes, because
+installing a new catalog restarts that context's app-server.
 
 The OpenRouter app-server receives `model_context_window` set to the selected
 model's maximum context length. The alias applies Codex's effective-window
@@ -77,6 +84,11 @@ percentage, so `/status` reports the usable window rather than the raw provider
 maximum. OpenAI app-servers receive no OpenRouter context override and continue
 to use the Codex Home configuration. `/status` uses the selected OpenRouter
 alias window to avoid retaining a stale denominator from an earlier model.
+The used-token figure is the most recent usage estimate reported by Codex,
+not the complete internal counter used for compaction decisions. That counter
+can include additional history, so compaction may start while `/status` shows
+space remaining. The app-server does not expose a reliable exact trigger count
+to TeleCodex.
 
 ## Codex features exposed by the bot
 

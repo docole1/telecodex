@@ -111,7 +111,7 @@
       "effort_unknown": "reasoning effort unknown",
       "permissions_unknown": "unknown (external chat)",
       "permissions_default": "Codex policy ({policy})",
-      "context_usage": "{percent}% ({used} / {window} tokens)",
+      "context_usage": "{percent}% ({used} / {window} tokens; latest Codex estimate, compaction may count more)",
       "context_unknown_window": "{used} tokens; window size unknown",
       "rate_limit": "{remaining}% remaining; resets at {reset} MSK",
       "rate_limit_no_reset": "{remaining}% remaining"

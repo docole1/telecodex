@@ -1461,9 +1461,24 @@ class TelegramUserController(McpTelegramMixin):
                 self._text("recovery.label.blocked"),
             )
             return
+        started_at = monotonic()
         try:
             status = await self._codex().status_text(include_account=not self.is_group)
+            logger.info(
+                "Codex status collected",
+                extra={
+                    "event": "telegram.command.status.collected",
+                    "duration_ms": round((monotonic() - started_at) * 1000),
+                },
+            )
             await self.telegram.send_message(incoming.chat_id, status)
+            logger.info(
+                "Codex status delivered",
+                extra={
+                    "event": "telegram.command.status.delivered",
+                    "duration_ms": round((monotonic() - started_at) * 1000),
+                },
+            )
         except Exception as exc:
             self._log_failure(
                 "Could not read Codex status",
@@ -2667,9 +2682,17 @@ class TelegramUserController(McpTelegramMixin):
         if not codex.state.thread_id:
             await self.telegram.send_message(chat_id, self._text("common.label.no_chat"))
             return
+        started_at = monotonic()
         self._start_typing()
         try:
             await codex.compact_thread()
+            logger.info(
+                "Codex manual compaction accepted",
+                extra={
+                    "event": "telegram.command.compact.accepted",
+                    "duration_ms": round((monotonic() - started_at) * 1000),
+                },
+            )
         except CodexChatBusyError:
             await self._finish_typing()
             await self.telegram.send_message(chat_id, self._text("thread_commands.label.busy"))

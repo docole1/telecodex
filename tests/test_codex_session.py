@@ -59,6 +59,109 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
             )
         return session, app_server, store
 
+    async def test_openrouter_catalog_refresh_is_cached_and_can_be_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, server, _store = self._build_session(
+                workspace, None,
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            server.provider_id = OPENROUTER_PROVIDER_ID
+            server.model_catalog_json_path = None
+            server.model_catalog_model_slugs = ()
+            server.is_running = True
+            slug = "@preset/harness-codex"
+            first = workspace / "first.json"
+            second = workspace / "second.json"
+            with (
+                patch("telecodex.codex.session.openrouter_model_catalog_path", new=AsyncMock(side_effect=[first, second])) as build,
+                patch("telecodex.codex.session.openrouter_catalog_context_window", return_value=1_048_576),
+            ):
+                self.assertTrue(await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug))
+                self.assertFalse(await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug))
+                self.assertEqual(build.await_count, 1)
+                self.assertTrue(await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug, force_refresh=True))
+                self.assertEqual(build.await_count, 2)
+                self.assertEqual(server.model_catalog_json_path, second)
+
+    async def test_openrouter_catalog_refreshes_after_cache_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, server, _store = self._build_session(
+                workspace, None,
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            slug = "@preset/harness-codex"
+            server.provider_id = OPENROUTER_PROVIDER_ID
+            server.model_catalog_json_path = None
+            server.model_catalog_model_slugs = ()
+            server.is_running = True
+            first, second = workspace / "first.json", workspace / "second.json"
+            with (
+                patch("telecodex.codex.session.openrouter_model_catalog_path", new=AsyncMock(side_effect=[first, second])) as build,
+                patch("telecodex.codex.session.openrouter_catalog_context_window", return_value=1_048_576),
+                patch("telecodex.codex.session.monotonic", side_effect=[100.0, 159.0, 161.0, 161.0]),
+            ):
+                await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug)
+                await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug)
+                self.assertEqual(build.await_count, 1)
+                await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug)
+                self.assertEqual(build.await_count, 2)
+                self.assertEqual(server.model_catalog_json_path, second)
+
+    async def test_openrouter_catalog_defers_refresh_if_turn_starts_during_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, server, _store = self._build_session(
+                workspace, None,
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            slug = "@preset/harness-codex"
+            current = workspace / "current.json"
+            server.provider_id = OPENROUTER_PROVIDER_ID
+            server.model_catalog_json_path = current
+            server.model_catalog_model_slugs = (slug,)
+            server.is_running = True
+            session._openrouter_catalog_models = {slug}
+
+            async def begin_turn(**_kwargs: Any) -> Path:
+                session.active_turn_id = "turn-active"
+                return workspace / "new-version.json"
+
+            with (
+                patch("telecodex.codex.session.openrouter_model_catalog_path", new=AsyncMock(side_effect=begin_turn)),
+                patch("telecodex.codex.session.openrouter_catalog_context_window", return_value=1_048_576),
+            ):
+                self.assertFalse(await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug))
+            self.assertEqual(server.stop_calls, 0)
+            self.assertEqual(server.model_catalog_json_path, current)
+
+    async def test_openrouter_catalog_never_restarts_active_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            session, server, _store = self._build_session(
+                workspace, None,
+                on_status=lambda *_args: asyncio.sleep(0),
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            slug = "@preset/harness-codex"
+            server.provider_id = OPENROUTER_PROVIDER_ID
+            server.model_catalog_json_path = workspace / "active.json"
+            server.model_catalog_model_slugs = (slug,)
+            server.is_running = True
+            session._openrouter_catalog_models = {slug}
+            session.active_turn_id = "turn-active"
+            with patch("telecodex.codex.session.openrouter_model_catalog_path", new=AsyncMock()) as build:
+                self.assertFalse(await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug))
+                with self.assertRaises(CodexChatBusyError):
+                    await session._configure_openrouter_model_catalog(OPENROUTER_PROVIDER_ID, slug, force_refresh=True)
+                build.assert_not_awaited()
+                self.assertEqual(server.stop_calls, 0)
+                self.assertTrue(server.is_running)
+
     async def test_openrouter_session_loads_a_catalog_for_its_selected_slug(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)
@@ -1403,6 +1506,51 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
                 None,
             )
             self.assertEqual(store.load_thread("thread-openai-copy").model_provider, OPENAI_PROVIDER_ID)
+
+    async def test_compaction_notifications_ignore_other_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            statuses: list[str] = []
+
+            async def on_status(key: str, _command: object = None, _item_id: str | None = None) -> None:
+                statuses.append(key)
+
+            session, _app_server, _store = self._build_session(
+                Path(temp_dir),
+                "thread-root",
+                on_status=on_status,
+                on_finished=lambda *_args: asyncio.sleep(0),
+            )
+            session._manual_compaction_future = asyncio.get_running_loop().create_future()
+            for method in ("item/started", "item/completed"):
+                session._on_event({
+                    "method": method,
+                    "params": {
+                        "threadId": "thread-child",
+                        "turnId": "child-turn",
+                        "item": {"id": "child-compact", "type": "contextCompaction"},
+                    },
+                })
+            await asyncio.sleep(0)
+            self.assertEqual(statuses, [])
+            self.assertFalse(session._manual_compaction_item_completed)
+
+            for item_id in ("first", "second"):
+                for method in ("item/started", "item/completed"):
+                    session._on_event({
+                        "method": method,
+                        "params": {
+                            "threadId": "thread-root",
+                            "item": {"id": item_id, "type": "contextCompaction"},
+                        },
+                    })
+            await asyncio.sleep(0)
+            self.assertEqual(statuses, [
+                "status.label.compaction_started", "status.label.manual_compaction_completed",
+                "status.label.compaction_started", "status.label.manual_compaction_completed",
+            ])
+            self.assertTrue(session._manual_compaction_item_completed)
+            session._manual_compaction_future.cancel()
+            session._manual_compaction_future = None
 
     async def test_manual_compaction_reports_events_without_empty_task_answer(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
