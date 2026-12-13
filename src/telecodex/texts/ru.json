@@ -111,7 +111,7 @@
       "effort_unknown": "глубина рассуждений неизвестна",
       "permissions_unknown": "неизвестно (внешний диалог)",
       "permissions_default": "настройка Codex ({policy})",
-      "context_usage": "{percent}% ({used} / {window} токенов; последняя оценка Codex, порог сжатия может учитывать больше)",
+      "context_usage": "{percent}% ({used} / {window} токенов)",
       "context_unknown_window": "{used} токенов; размер окна неизвестен",
       "rate_limit": "{remaining}% осталось; сброс {reset} МСК",
       "rate_limit_no_reset": "{remaining}% осталось"
