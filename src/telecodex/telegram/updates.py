@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from aiogram.client.default import Default
 from aiogram.types import CallbackQuery, Message, Update
 
 from telecodex.documents.models import TelegramAttachment
@@ -146,7 +147,9 @@ def parse_aiogram_update(
         user_id = message.from_user.id if message.from_user is not None else None
         text = message.text if message.text is not None else message.caption or ""
         entities = message.entities if message.text is not None else message.caption_entities
-        raw_message = message.model_dump(mode="json", by_alias=True, exclude_none=True)
+        raw_message = message.model_dump(
+            mode="json", by_alias=True, exclude_none=True, fallback=_serialize_default
+        )
         attachments = _parse_message_attachments(raw_message)
         if user_id is None or (not text and not attachments):
             return None
@@ -227,7 +230,17 @@ def _normalize_update_for_aiogram(update: dict[str, Any]) -> dict[str, Any]:
 
 def aiogram_update_to_dict(update: Update) -> dict[str, Any]:
     """Serialize a typed update into Bot API JSON-compatible fields."""
-    return update.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return update.model_dump(
+        mode="json", by_alias=True, exclude_none=True, fallback=_serialize_default
+    )
+
+
+def _serialize_default(value: Any) -> None:
+    # Aiogram may materialize Default sentinels in nested link previews when
+    # mounting an incoming update on the bot; they have no JSON value.
+    if isinstance(value, Default):
+        return None
+    raise TypeError(f"Unsupported Telegram update value: {type(value).__name__}")
 
 
 def parse_command(text: str) -> tuple[str, str] | None:

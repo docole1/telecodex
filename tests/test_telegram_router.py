@@ -149,6 +149,42 @@ class TelegramUpdateRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(routed.prompt_text, "Run **this** task")  # type: ignore[union-attr]
         self.assertEqual(routes, {"route": "ordinary"})
 
+    async def test_links_with_previews_pass_polling_and_routing(self) -> None:
+        cases = (
+            ("https://example.com", [{"type": "url", "offset": 0, "length": 19}], "https://example.com"),
+            ("Open page", [{"type": "text_link", "offset": 5, "length": 4, "url": "https://example.com"}], "Open [page](https://example.com)"),
+        )
+        for text, entities, expected in cases:
+            with self.subTest(text=text):
+                controller = FakeController()
+                routes = TelegramUpdateRouters(controller, FakeMediaGroups())  # type: ignore[arg-type]
+                routes.dispatcher.update.outer_middleware(
+                    TelegramUpdateMiddleware(controller.state_store, controller, initial_offset=0)  # type: ignore[arg-type]
+                )
+                data = _message_update(text=text, entities=entities)
+                data["message"]["link_preview_options"] = {
+                    "url": "https://example.com", "is_disabled": False,
+                }
+                data["message"]["reply_to_message"] = {
+                    "message_id": 1,
+                    "date": 1_700_000_000,
+                    "from": {"id": 101, "is_bot": False, "first_name": "Test"},
+                    "chat": {"id": 101, "type": "private"},
+                    "text": "https://example.com",
+                    "link_preview_options": {"url": "https://example.com"},
+                }
+                update = Update.model_validate(data)
+
+                await routes.dispatcher.feed_update(self.bot, update)
+
+                self.assertEqual(controller.state_store.offset, 2)
+                self.assertEqual(len(controller.incoming), 1)
+                incoming, route = controller.incoming[0]
+                self.assertEqual(incoming.prompt_text, expected)
+                self.assertEqual(route, {"route": "ordinary"})
+                serialized = routes.media_groups.flushed[0]
+                self.assertFalse(serialized["message"]["link_preview_options"]["is_disabled"])
+
     async def test_command_router_keeps_plan_argument_entities(self) -> None:
         update = Update.model_validate(
             _message_update(
