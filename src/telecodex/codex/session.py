@@ -85,6 +85,24 @@ GOAL_TURN_START_TIMEOUT_SECONDS = 1.0
 TURN_COMPLETION_WAIT_SECONDS = 30
 MANUAL_COMPACTION_IDLE_POLL_SECONDS = 2.0
 OPENROUTER_CATALOG_REFRESH_SECONDS = 60.0
+ASSISTANT_PROGRESS_BOUNDARY_ITEM_TYPES = frozenset(
+    {
+        "commandExecution",
+        "collabAgentToolCall",
+        "collabToolCall",
+        "dynamicToolCall",
+        "enteredReviewMode",
+        "exitedReviewMode",
+        "fileChange",
+        "functionCall",
+        "functionCallOutput",
+        "imageGeneration",
+        "imageView",
+        "mcpToolCall",
+        "subAgentActivity",
+        "webSearch",
+    }
+)
 
 
 def _is_active_thread_writer_error(error: BaseException) -> bool:
@@ -121,6 +139,7 @@ class CodexSession:
         self._messages: dict[str, str] = {}
         self._message_phases: dict[str, str | None] = {}
         self._message_order: list[str] = []
+        self._pending_unphased_assistant_message_ids: list[str] = []
         self._plan_text: str | None = None
         self._plan_deltas: dict[str, str] = {}
         self._review_text: str | None = None
@@ -4379,6 +4398,7 @@ class CodexSession:
         self._messages = {}
         self._message_phases = {}
         self._message_order = []
+        self._pending_unphased_assistant_message_ids = []
         self._plan_text = None
         self._plan_deltas = {}
         self._review_text = None
@@ -4641,6 +4661,12 @@ class CodexSession:
             if not isinstance(item, dict):
                 return
             item_type = item.get("type")
+            if item_type in ASSISTANT_PROGRESS_BOUNDARY_ITEM_TYPES:
+                self._flush_pending_unphased_assistant_messages()
+            elif item_type == "agentMessage":
+                # A subsequent assistant message proves that any earlier
+                # unphased message was progress, not the turn's final answer.
+                self._flush_pending_unphased_assistant_messages()
             if item_type == "contextCompaction":
                 if not self._accept_compaction_event(params, item, "started"):
                     return
@@ -4738,8 +4764,13 @@ class CodexSession:
                         else:
                             phase = self._message_phases.get(item_id)
                         completed_text = self._messages[item_id].strip()
-                        if phase == "commentary" and completed_text:
+                        if phase in {"commentary", "partial_answer"} and completed_text:
+                            self._flush_pending_unphased_assistant_messages()
                             self._schedule_assistant_message(item_id, completed_text)
+                        elif phase is None and completed_text:
+                            if self._pending_unphased_assistant_message_ids:
+                                self._flush_pending_unphased_assistant_messages()
+                            self._pending_unphased_assistant_message_ids.append(item_id)
                 elif item.get("type") == "plan":
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():
@@ -4917,6 +4948,7 @@ class CodexSession:
             self._messages = {}
             self._message_phases = {}
             self._message_order = []
+            self._pending_unphased_assistant_message_ids = []
             if self._switch_interrupt_pending:
                 return
             if turn_id == self._recovered_turn_id:
@@ -5000,10 +5032,7 @@ class CodexSession:
             final_text = self._messages.get(final_ids[-1], "").strip()
             return final_text or self._review_text or ""
         last_id = self._message_order[-1]
-        if (
-            self._message_phases.get(last_id) == "commentary"
-            and last_id in self._assistant_message_ids
-        ):
+        if last_id in self._assistant_message_ids:
             return self._review_text or ""
         return self._messages.get(last_id, "").strip() or self._review_text or ""
 
@@ -5116,14 +5145,24 @@ class CodexSession:
     ) -> None:
         self._schedule_callback(self.on_status(text_key, command, item_id), "Codex status callback")
 
+    def _flush_pending_unphased_assistant_messages(self) -> None:
+        pending, self._pending_unphased_assistant_message_ids = (
+            self._pending_unphased_assistant_message_ids,
+            [],
+        )
+        for item_id in pending:
+            text = self._messages.get(item_id, "").strip()
+            if text:
+                self._schedule_assistant_message(item_id, text)
+
     def _schedule_assistant_message(self, item_id: str, text: str) -> None:
         if self.on_assistant_message is None or item_id in self._assistant_message_ids:
             return
         self._assistant_message_ids.add(item_id)
         logger.debug(
-            "Codex commentary message completed",
+            "Codex assistant progress message scheduled",
             extra={
-                "event": "codex.message.commentary.completed",
+                "event": "codex.message.progress.scheduled",
                 "item_hash": log_identifier(item_id, namespace="codex-item"),
                 "text_length": len(text),
             },

@@ -64,7 +64,10 @@ Completed Codex `commentary` messages are sent as separate replies in both
 modes. Detailed mode additionally sends tool, review, image, and subagent
 activity. Long assistant answers use `format_long_text`; transcript messages
 use `split_plain_text`. The practical Telegram message limit is 3900
-characters.
+characters. Assistant messages without a phase are buffered and sent as
+progress when the turn starts another tool or assistant message; if the turn
+ends first, the latest one is delivered as the final answer. Analysis items
+are not sent.
 
 The service aggregates Telegram album updates and persists incomplete album
 state through SQLite. Document and audio preparation is described in

@@ -1327,6 +1327,162 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(finished[0]["text"], "Done.")
             self.assertEqual(order, ["commentary", "final"])
 
+    async def test_unphased_assistant_message_before_tool_is_delivered_as_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            delivered: list[tuple[str, str]] = []
+            finished: list[dict[str, Any]] = []
+
+            async def no_status(
+                _key: str, _details: object = None, _item_id: str | None = None
+            ) -> None:
+                return None
+
+            async def on_assistant_message(item_id: str, text: str) -> None:
+                delivered.append((item_id, text))
+
+            async def on_finished(result: dict[str, Any]) -> None:
+                finished.append(result)
+
+            session, _app_server, _store = self._build_session(
+                Path(temp_dir),
+                "thread-unphased-progress",
+                on_status=no_status,
+                on_finished=on_finished,
+                on_assistant_message=on_assistant_message,
+            )
+            thread_id = "thread-unphased-progress"
+            turn_id = "turn-unphased-progress"
+            session._on_event({
+                "method": "turn/started",
+                "params": {"threadId": thread_id, "turn": {"id": turn_id}},
+            })
+            session._on_event({
+                "method": "item/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": "progress-1", "type": "agentMessage"},
+                },
+            })
+            session._on_event({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": "progress-1",
+                    "delta": "Starting the command.",
+                },
+            })
+            session._on_event({
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {
+                        "id": "progress-1",
+                        "type": "agentMessage",
+                        "text": "Starting the command.",
+                    },
+                },
+            })
+            self.assertEqual(delivered, [])
+
+            session._on_event({
+                "method": "item/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": "command-1", "type": "commandExecution", "command": "sleep 20"},
+                },
+            })
+            await asyncio.gather(*session._assistant_message_tasks)
+            self.assertEqual(delivered, [("progress-1", "Starting the command.")])
+
+            session._on_event({
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": "command-1", "type": "commandExecution", "status": "completed"},
+                },
+            })
+            session._on_event({
+                "method": "item/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": "final-1", "type": "agentMessage"},
+                },
+            })
+            session._on_event({
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": "final-1", "type": "agentMessage", "text": "Command finished."},
+                },
+            })
+            session._on_event({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turn": {"id": turn_id, "status": "completed"},
+                },
+            })
+            assert session._turn_completion_task is not None
+            await session._turn_completion_task
+
+            self.assertEqual(delivered, [("progress-1", "Starting the command.")])
+            self.assertEqual(finished[0]["text"], "Command finished.")
+
+    async def test_unphased_final_message_is_not_delivered_as_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            delivered: list[tuple[str, str]] = []
+            finished: list[dict[str, Any]] = []
+
+            async def no_status(
+                _key: str, _details: object = None, _item_id: str | None = None
+            ) -> None:
+                return None
+
+            async def on_assistant_message(item_id: str, text: str) -> None:
+                delivered.append((item_id, text))
+
+            async def on_finished(result: dict[str, Any]) -> None:
+                finished.append(result)
+
+            session, _app_server, _store = self._build_session(
+                Path(temp_dir),
+                "thread-unphased-final",
+                on_status=no_status,
+                on_finished=on_finished,
+                on_assistant_message=on_assistant_message,
+            )
+            session._on_event({
+                "method": "turn/started",
+                "params": {"threadId": "thread-unphased-final", "turn": {"id": "turn-unphased-final"}},
+            })
+            session._on_event({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "thread-unphased-final",
+                    "turnId": "turn-unphased-final",
+                    "item": {"id": "final-1", "type": "agentMessage", "text": "Done."},
+                },
+            })
+            session._on_event({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-unphased-final",
+                    "turn": {"id": "turn-unphased-final", "status": "completed"},
+                },
+            })
+            assert session._turn_completion_task is not None
+            await session._turn_completion_task
+
+            self.assertEqual(delivered, [])
+            self.assertEqual(finished[0]["text"], "Done.")
+
     async def test_interrupted_turn_does_not_repeat_delivered_commentary_as_final(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             delivered: list[str] = []
