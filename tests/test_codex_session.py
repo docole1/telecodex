@@ -1818,7 +1818,7 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
             await session.wait_for_manual_compaction_barrier()
             self.assertFalse(session.is_busy)
 
-    async def test_manual_compaction_waits_for_background_terminals(self) -> None:
+    async def test_manual_compaction_keeps_background_terminals_running(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             statuses: list[str] = []
 
@@ -1839,49 +1839,48 @@ class ThreadLifecycleSessionTests(unittest.IsolatedAsyncioTestCase):
                 "nextCursor": None,
             }
 
-            with patch("telecodex.codex.session.MANUAL_COMPACTION_IDLE_POLL_SECONDS", 0.001):
-                await session.compact_thread()
-                for _ in range(40):
-                    if any(
-                        method == "thread/backgroundTerminals/list"
-                        for method, _params in app_server.requests
-                    ):
-                        break
-                    await asyncio.sleep(0)
-                for _ in range(10):
-                    if "status.compaction_queued" in statuses:
-                        break
-                    await asyncio.sleep(0)
-                self.assertEqual(statuses.count("status.compaction_queued"), 1)
-                self.assertFalse(
-                    any(method == "thread/compact/start" for method, _params in app_server.requests)
-                )
-
-                app_server.responses["thread/backgroundTerminals/list"] = {
-                    "data": [],
-                    "nextCursor": None,
+            await session.compact_thread()
+            for _ in range(100):
+                if any(method == "thread/compact/start" for method, _params in app_server.requests):
+                    break
+                await asyncio.sleep(0.001)
+            self.assertIn(
+                (
+                    "thread/compact/start",
+                    {"threadId": "thread-compact-background"},
+                ),
+                app_server.requests,
+            )
+            self.assertNotIn("status.compaction_queued", statuses)
+            self.assertFalse(
+                any(method == "thread/backgroundTerminals/list" for method, _params in app_server.requests)
+            )
+            session._on_event(
+                {"method": "turn/started", "params": {"threadId": "thread-compact-background", "turn": {"id": "compact-turn"}}}
+            )
+            session._on_event(
+                {
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread-compact-background",
+                        "turn": {"id": "compact-turn", "status": "completed"},
+                    },
                 }
-                for _ in range(100):
-                    if any(method == "thread/compact/start" for method, _params in app_server.requests):
-                        break
-                    await asyncio.sleep(0.001)
-                self.assertIn(
-                    (
-                        "thread/compact/start",
-                        {"threadId": "thread-compact-background"},
-                    ),
-                    app_server.requests,
-                )
-                session._on_event(
-                    {"method": "turn/started", "params": {"turn": {"id": "compact-turn"}}}
-                )
-                session._on_event(
-                    {
-                        "method": "turn/completed",
-                        "params": {"turn": {"id": "compact-turn", "status": "completed"}},
-                    }
-                )
-                await session.wait_for_manual_compaction_barrier()
+            )
+            await session.wait_for_manual_compaction_barrier()
+            self.assertEqual(
+                sum(
+                    method == "thread/backgroundTerminals/list"
+                    for method, _params in app_server.requests
+                ),
+                1,
+            )
+            self.assertFalse(
+                any(method == "thread/unsubscribe" for method, _params in app_server.requests)
+            )
+            terminals = await session.list_background_terminals()
+            self.assertEqual(len(terminals), 1)
+            self.assertEqual(terminals[0].process_id, "server-1")
 
             self.assertFalse(session.is_busy)
 

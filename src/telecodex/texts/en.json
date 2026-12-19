@@ -412,7 +412,7 @@
       "forked": "<strong>Chat copy created.</strong> Work is continuing in it; the original chat was preserved.",
       "forked_shell_closed": "<strong>Chat copy created.</strong> Work is continuing in it; the original chat was preserved. Interactive shell closed; regular messages now go to Codex.",
       "compact_failed": "Could not start context compaction.",
-      "compact_queued": "Compaction queued. It will start after the current task and background commands finish.",
+      "compact_queued": "Compaction queued. It will start after the current task finishes.",
       "input_queued_after_compact": "Message queued after compaction (position {position}).",
       "compact_queue_full": "Queue after compaction is full; message was not accepted.",
       "compact_queue_wait_failed": "The queue after compaction is waiting for Codex recovery. Check /status; new messages remain queued.",

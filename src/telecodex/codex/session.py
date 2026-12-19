@@ -2379,11 +2379,10 @@ class CodexSession:
                         notify_queued()
                         await asyncio.sleep(MANUAL_COMPACTION_IDLE_POLL_SECONDS)
                         continue
-                    terminals = await self.list_background_terminals()
                 except RpcError as exc:
                     if "unknown method" in str(exc).casefold() or "method not found" in str(exc).casefold():
                         raise RuntimeError(
-                            "Codex cannot confirm whether background terminals are still running"
+                            "Codex cannot confirm whether the thread is idle before compaction"
                         ) from exc
                     logger.warning(
                         "Could not check whether Codex is idle before manual compaction",
@@ -2409,14 +2408,12 @@ class CodexSession:
                     await asyncio.sleep(MANUAL_COMPACTION_IDLE_POLL_SECONDS)
                     continue
 
-                if terminals:
-                    notify_queued()
-                    await asyncio.sleep(MANUAL_COMPACTION_IDLE_POLL_SECONDS)
-                    continue
-
                 retry_after_lock = False
                 future: asyncio.Future[None] | None = None
                 async with self._thread_use_lock:
+                    # Background terminals are separate from an active turn.
+                    # Codex can compact an idle thread while those processes
+                    # continue running, so only recheck turn/tool activity here.
                     if (
                         not self._manual_compaction_requested
                         or self.state.thread_id != thread_id
@@ -2430,37 +2427,31 @@ class CodexSession:
                         retry_after_lock = True
                     else:
                         try:
-                            terminals = await self.list_background_terminals()
-                        except RpcError as exc:
-                            if "unknown method" in str(exc).casefold() or "method not found" in str(exc).casefold():
-                                raise RuntimeError(
-                                    "Codex cannot confirm whether background terminals are still running"
-                                ) from exc
-                            logger.warning(
-                                "Could not recheck Codex background terminals before compaction",
-                                extra={
-                                    "event": "codex.compaction.background_terminal_recheck_failed",
-                                    "error_type": type(exc).__name__,
-                                    **self._thread_log_fields(thread_id),
-                                },
+                            thread_response = await self.app_server.request(
+                                "thread/read",
+                                {"threadId": thread_id},
+                                timeout_seconds=30,
                             )
-                            retry_after_lock = True
+                            thread = thread_response.get("thread")
+                            status = thread.get("status") if isinstance(thread, dict) else None
+                            status_type = status.get("type") if isinstance(status, dict) else None
                         except Exception as exc:
                             logger.warning(
-                                "Could not recheck Codex background terminals before compaction",
+                                "Could not recheck the Codex thread before compaction",
                                 extra={
-                                    "event": "codex.compaction.background_terminal_recheck_failed",
+                                    "event": "codex.compaction.thread_recheck_failed",
                                     "error_type": type(exc).__name__,
                                     **self._thread_log_fields(thread_id),
                                 },
                             )
                             retry_after_lock = True
                         else:
-                            if terminals:
+                            if status_type != "idle":
                                 retry_after_lock = True
                             elif (
                                 self.active_turn_id is not None
                                 or self.has_active_command_execution
+                                or not self._manual_compaction_requested
                                 or (
                                     self.state.pending_turn is not None
                                     and self.state.pending_turn.phase in {"starting", "running"}
@@ -2468,61 +2459,27 @@ class CodexSession:
                             ):
                                 retry_after_lock = True
                             else:
+                                future = asyncio.get_running_loop().create_future()
+                                self._manual_compaction_future = future
+                                self._manual_compaction_turn_id = None
+                                self._manual_compaction_item_completed = False
+                                self._manual_compaction_started_at = monotonic()
+                                self._turn_completed_event = asyncio.Event()
                                 try:
-                                    thread_response = await self.app_server.request(
-                                        "thread/read",
+                                    await self.app_server.request(
+                                        "thread/compact/start",
                                         {"threadId": thread_id},
                                         timeout_seconds=30,
                                     )
-                                    thread = thread_response.get("thread")
-                                    status = thread.get("status") if isinstance(thread, dict) else None
-                                    status_type = status.get("type") if isinstance(status, dict) else None
                                 except Exception as exc:
                                     logger.warning(
-                                        "Could not recheck the Codex thread before compaction",
+                                        "Codex rejected or did not confirm the manual compaction request",
                                         extra={
-                                            "event": "codex.compaction.thread_recheck_failed",
+                                            "event": "codex.compaction.start_unconfirmed",
                                             "error_type": type(exc).__name__,
                                             **self._thread_log_fields(thread_id),
                                         },
                                     )
-                                    retry_after_lock = True
-                                else:
-                                    if status_type != "idle":
-                                        retry_after_lock = True
-                                    elif (
-                                        self.active_turn_id is not None
-                                        or self.has_active_command_execution
-                                        or not self._manual_compaction_requested
-                                        or (
-                                            self.state.pending_turn is not None
-                                            and self.state.pending_turn.phase
-                                            in {"starting", "running"}
-                                        )
-                                    ):
-                                        retry_after_lock = True
-                                    else:
-                                        future = asyncio.get_running_loop().create_future()
-                                        self._manual_compaction_future = future
-                                        self._manual_compaction_turn_id = None
-                                        self._manual_compaction_item_completed = False
-                                        self._manual_compaction_started_at = monotonic()
-                                        self._turn_completed_event = asyncio.Event()
-                                        try:
-                                            await self.app_server.request(
-                                                "thread/compact/start",
-                                                {"threadId": thread_id},
-                                                timeout_seconds=30,
-                                            )
-                                        except Exception as exc:
-                                            logger.warning(
-                                                "Codex rejected or did not confirm the manual compaction request",
-                                                extra={
-                                                    "event": "codex.compaction.start_unconfirmed",
-                                                    "error_type": type(exc).__name__,
-                                                    **self._thread_log_fields(thread_id),
-                                                },
-                                            )
 
                 if retry_after_lock:
                     notify_queued()

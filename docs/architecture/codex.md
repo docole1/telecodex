@@ -29,10 +29,10 @@ Telegram modules.
 - Active `commandExecution` items are tracked separately so a silent but
   long-running CLI command does not trigger quiet-turn recovery.
 - Manual compaction is a turn-boundary barrier. It waits for the active turn's
-  completion delivery, an idle `thread/read`, no active `commandExecution`
-  items, and an empty background-terminal list before calling
-  `thread/compact/start`. Stale compaction state is cleared only after Codex
-  confirms the thread is idle.
+  completion delivery, an idle `thread/read`, and no active `commandExecution`
+  items before calling `thread/compact/start`. Existing background terminals
+  remain running during and after compaction. Stale compaction state is cleared
+  only after Codex confirms the thread is idle.
 - Thread operation waits are bounded. A completion callback timeout does not
   cancel that callback or claim that the turn ended.
 - Turn start and steering are serialized against `thread/unsubscribe` with a

@@ -78,8 +78,9 @@ state through SQLite. Document and audio preparation is described in
 An ordinary message received during an active Codex turn is sent immediately
 as `turn/steer`. `/compact` instead creates a barrier: the current turn and its
 completion delivery must finish, Codex must report the thread idle, active
-`commandExecution` items must be gone, and `/ps` must report no background
-terminals before `thread/compact/start` is called.
+`commandExecution` items must be gone before `thread/compact/start` is called.
+Existing background terminals such as a development server keep running while
+the history is compacted.
 
 Ordinary messages received after the barrier is requested are acknowledged and
 queued per Telegram context. They start one at a time in FIFO order after
